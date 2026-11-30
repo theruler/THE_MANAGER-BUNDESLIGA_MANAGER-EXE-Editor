@@ -19,6 +19,8 @@ CELL_W, CELL_H = 12, 11
 SHEET_COLS = 24
 Y_OFFSET = 35
 ALLOW_NEGATIVE_BALL_Y = False
+PLAYER_STEP_PX = 2.0 # Default run speed in px per frame (measured on the original scene 68.T: 2 px per tick, one animation phase per tick).
+BALL_MOVE_MIN = 0.5 # Ball displacement (px) from which the ball sprite advances one rotation phase.
 BALL_Y_MIN = -Y_OFFSET if ALLOW_NEGATIVE_BALL_Y else 0
 WIN_W, WIN_H = 182, 96
 SCROLL_MAX_X, SCROLL_MAX_Y = 137, 15
@@ -1397,7 +1399,7 @@ class ToreEditorPanel(ttk.Frame):
         self.loop = tk.BooleanVar(value=True)
         self.fps = tk.IntVar(value=12)
         self.zoom = tk.IntVar(value=3 if self.winfo_screenwidth() >= 1600 else 2)
-        self.speed = tk.DoubleVar(value=3.0)
+        self.speed = tk.DoubleVar(value=PLAYER_STEP_PX) # px per frame: the original players run at most 2 px per tick.
         self.sx, self.sy = tk.IntVar(), tk.IntVar()
         self.cat_var = tk.StringVar()
         self.snd_var = tk.IntVar(value=-1)
@@ -2746,6 +2748,7 @@ class ToreEditorPanel(ttk.Frame):
         if self.playing:
             a, b = self.loop_range()
             self.goto(a if (mode == "all" or self.idx > b) else self.idx)
+            self._play_due = None
             self.after(10, self.tick)
 
     def tick(self):
@@ -2765,7 +2768,11 @@ class ToreEditorPanel(ttk.Frame):
             fps = max(1, int(self.fps.get()))
         except (tk.TclError, ValueError):
             fps = 12
-        self.after(int(1000 / fps), self.tick)
+        now = time.perf_counter() # Deadline scheduling: drawing time is subtracted, so the real rate is the fps shown.
+        due = getattr(self, "_play_due", None)
+        due = now + 1.0 / fps if due is None or due < now - 0.5 else due + 1.0 / fps
+        self._play_due = due
+        self.after(max(1, int((due - now) * 1000)), self.tick)
 
     def ins_frame(self):
         if len(self.scene.frames) >= MAX_FRAMES:
@@ -3375,7 +3382,7 @@ class ToreEditorPanel(ttk.Frame):
         self.multi = {sl} if sl is not None else set()
         if changed and sl is not None:
             self.cat_var.set("")
-            self.speed.set(8.0 if cls(self.fr.figs[sl][2]) in "SB" else 3.0)
+            self.speed.set(8.0 if cls(self.fr.figs[sl][2]) in "SB" else PLAYER_STEP_PX)
         self.refresh()
 
     def on_tree(self, _e):
@@ -3973,7 +3980,7 @@ class ToreEditorPanel(ttk.Frame):
         try:
             return max(0.5, float(self.speed.get()))
         except (tk.TclError, ValueError):
-            return 3.0
+            return PLAYER_STEP_PX
 
 
     def _clampx(self, v, sid):
@@ -4096,9 +4103,16 @@ class ToreEditorPanel(ttk.Frame):
             if c == "B":
                 if not BALL_ROT:
                     continue
-                for i in range(i0, i1 + 1):
-                    fs[i].figs[sl][2] = BALL_ROT[i % len(BALL_ROT)]
-                    fs[i].touch()
+                cur = fs[i0 - 1].figs[sl][2]
+                k = BALL_ROT.index(cur) if cur in BALL_ROT else -1
+                for i in range(i0, i1 + 1): # Original: one rotation phase per frame while the ball moves, held while it rests.
+                    a, b = fs[i - 1].figs[sl], fs[i].figs[sl]
+                    if math.hypot(b[0] - a[0], b[1] - a[1]) >= BALL_MOVE_MIN:
+                        k = (k + 1) % len(BALL_ROT)
+                        cur = BALL_ROT[k]
+                    if cur in BALL_ROT:
+                        fs[i].figs[sl][2] = cur
+                        fs[i].touch()
                 continue
             dirs = []
             for i in range(i0, i1 + 1):
@@ -4112,6 +4126,8 @@ class ToreEditorPanel(ttk.Frame):
             prev_sid = fs[i0 - 1].figs[sl][2]
             face = dir_of_sprite(prev_sid)
             ph = 0
+            c0 = loco_cycle(prev_sid, face)
+            last_d = face if (c0 and prev_sid in c0) else None # Direction of the run in progress (None = standing).
             protected = set()
             if not force:
                 for a_, b_, _k, _s in find_actions([f_.figs[sl][2] for f_ in fs]):
@@ -4120,18 +4136,22 @@ class ToreEditorPanel(ttk.Frame):
                 f = fs[i]
                 g = f.figs[sl]
                 if not force and (g[2] not in loco_ids(g[2]) or i in protected):
-                    prev_sid, face, ph = g[2], dir_of_sprite(g[2]), 0
+                    prev_sid, face, ph, last_d = g[2], dir_of_sprite(g[2]), 0, None
                     continue
                 d = dirs[n]
                 if d is None:
                     new = stand_id(g[2], face)
                     ph = 0
+                    last_d = None
                 else:
                     face = d
                     cyc = loco_cycle(g[2], d)
                     if not cyc:
                         prev_sid = g[2]
                         continue
+                    if last_d is not None and d != last_d: # Original: a new direction restarts its cycle at phase 0.
+                        ph = 0
+                    last_d = d
                     if prev_sid in cyc and ph == 0:
                         ph = (cyc.index(prev_sid) + 1) % len(cyc)
                     new = cyc[ph % len(cyc)]
