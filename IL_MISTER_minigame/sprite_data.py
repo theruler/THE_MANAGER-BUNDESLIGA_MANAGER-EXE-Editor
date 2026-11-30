@@ -16,18 +16,24 @@ DEFAULT_ACTIONS = { # Fallback frame sequences; E/W are ordered frames; travel m
         "moonwalk": {"label": "Moonwalk", "E": [55, 54, 55, 53], "W": [3, 4, 3, 5], "travel": True},
         "cele": {"label": "Celebration", "E": [25, 26, 27, 26, 27, 26, 27], "W": [25, 26, 27, 26, 27, 26, 27], "single": True},
     },
-    "moves": {"E": [3, 4, 3, 5], "NE": [0, 1, 0, 2], "N": [28, 29, 28, 30], "NW": [58, 57, 58, 56],
-              "W": [55, 54, 55, 53], "SW": [52, 51, 52, 50], "S": [31, 32, 31, 33], "SE": [6, 7, 6, 8]},
+    "moves": {"E": [3, 4, 5], "NE": [0, 1, 2], "N": [28, 29, 30], "NW": [56, 57, 58], # Run cycles measured on the original replay 68.T: 3 ascending sprites per direction.
+              "W": [53, 54, 55], "SW": [50, 51, 52], "S": [31, 32, 33], "SE": [6, 7, 8]},
+    "stand": {"E": 3, "NE": 0, "N": 28, "NW": 58, "W": 55, "SW": 52, "S": 31, "SE": 6}, # Idle pose per facing (same as the previous tables).
     "referee": {
-        "move": {"E": [121, 122, 121, 123], "NE": [118, 119, 118, 120], "N": [126, 127, 126, 128],
-                 "NW": [139, 138, 139, 137], "W": [136, 135, 136, 134], "SW": [133, 132, 133, 134],
+        "move": {"E": [121, 122, 123], "NE": [118, 119, 118, 120], "N": [126, 127, 126, 128],
+                 "NW": [139, 138, 139, 137], "W": [135, 136], "SW": [133, 132, 133, 134],
                  "S": [129, 130, 129, 131], "SE": [124, 125, 124, 123]},
         "stand": {"E": 121, "NE": 118, "N": 126, "NW": 139, "W": 136, "SW": 133, "S": 129, "SE": 124}},
     "ball": {"rotation": [142, 143, 144]},
 }
+ANIM_HZ = 20.0 # Original engine tick: one animation phase per tick (players AND ball). Keep it a divisor of 60 so replay frames and phases stay locked (20 -> 3 ticks).
+LIVE_SAMPLE_AT_ANIM_HZ = True # Live view shows the same ANIM_HZ-sampled frames as the replay file (sprite and position change together, 1 phase per visible step). False = every 1/60 s update is shown.
+RUN_ANIM_BY_DIST = False # False = original behaviour (legs follow time, even at 1 px/tick). True = legs follow the pixels walked (no skating, but not the original feel).
+RUN_STRIDE_PX = 2.0 # Only used when RUN_ANIM_BY_DIST is True: screen pixels per phase (the original walks ~2 px per tick).
 DIRS = ["E", "NE", "N", "NW", "W", "SW", "S", "SE"] # Supported eight-way movement directions and their ordering.
 NORTH_TO_SOUTH = {"N": "S", "NE": "SE", "NW": "SW"} # Direction remapping when the team attacks toward the opposite end.
 STOP_FLIP = {"N": "S", "NE": "SE", "NW": "SW", "S": "N", "SE": "NE", "SW": "NW"} # Facing-direction correction applied when a moving player stops.
+KICK_LEAD = {"E": [3, 4, 3], "W": [55, 54, 55]} # Pass wind-up frames (previously cut from the old 4-phase run cycle).
 CELE_SLIDE = {"E": [13, 14, 14, 14], "W": [45, 44, 44, 44]} # Sprite-frame sequences used for the short slide-celebration pose.
 
 ACT_SPEC = { # Action timing: frame duration, contact frame, hold time, optional active range.
@@ -86,6 +92,19 @@ def team_sprite_offset(team): # Return the sprite index offset for the specified
 
 def run_cycle(team, d): # Return the movement cycle for a team and direction.
     return [team_sprite_offset(team) + k for k in MOVE_E[d]]
+
+
+def run_sid(team, d, stride): # Run-cycle sprite for a stride counted in phases (epsilon: float drift must not shift a phase boundary).
+    cyc = MOVE_E[d]
+    return team_sprite_offset(team) + cyc[int(stride + 1e-6) % len(cyc)]
+
+
+def run_stride_step(stride, was_still, face_changed, dt, moved): # Original rules: standing->moving shows phase 1, a new direction restarts at phase 0, then +1 phase per tick.
+    if was_still:
+        stride = 1.0
+    elif face_changed:
+        stride = 0.0
+    return stride + (moved / RUN_STRIDE_PX if RUN_ANIM_BY_DIST else dt * ANIM_HZ)
 
 
 def stand_sid(team, d): # Return the standing sprite ID for a team and direction.

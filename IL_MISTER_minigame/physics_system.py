@@ -4,7 +4,7 @@ import random
 from ball_model import step_ball_physics
 from game_utils import clamp, dir8, unit
 from geometry import (
-    BAR_HI, BOX_D, depth_k, depth_slow, depth_v_k, FW, GOAL_D, GOAL_H, GOAL_NET_H, HALF_MOUTH, in_box_fn, L,
+    BAR_HI, BOX_D, depth_k, depth_k_player, depth_slow, depth_v_k, depth_v_k_player, FW, GOAL_D, GOAL_H, GOAL_NET_H, HALF_MOUTH, in_box_fn, L,
     POST_T, s2w, screen_x_of, V_BOT, V_GC, V_MAX_P, V_MID, V_MIN_P, V_TOP, w2s,
 )
 from i18n import tr
@@ -14,7 +14,8 @@ from match_config import (AIR_MIN_Z, BALL_GRAVITY, BLOCK_CHANCE, BOX_EXIT_SPEED,
                           KEEPER_SAVE_MAX, KEEPER_SAVE_MIN, KEEPER_SPEED_K, PLAYER_CATCH_HEIGHT, PLAYER_CATCH_RADIUS, PENALTY_READ_BASE, PENALTY_READ_SKILL,
                           PLAYER_INTERCEPT_RADIUS, PLAYER_SPEED, REACH_FIRST, REF_NEAR, STRIKE_REACH, TAKER_STALL_SECS,
                           TAKER_UNSTICK_K, TAKER_UNSTICK_SECS, TEAM_NAMES, STANDING_BALL_OFFSET, THROW_HOLD_Z, THROW_RELEASE_Z)
-from sprite_data import ACT_SPEC, CELE_SLIDE, SLOWMO_KEYS, STOP_FLIP, action_sids, run_cycle, stand_sid, team_sprite_offset
+from sprite_data import (ACT_SPEC, ANIM_HZ, CELE_SLIDE, KICK_LEAD, SLOWMO_KEYS, STOP_FLIP, action_sids, run_sid, run_stride_step,
+                         stand_sid, team_sprite_offset)
 
 PUSH_TICKS = 3 # Fast championship simulation only: engine steps the team-mates' push on a player is reused for.
 
@@ -191,7 +192,8 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
         if b.age > 2.5:
             b.intended = None
             b.pass_active = False
-        b.spin += math.hypot(b.vx, b.vv) * dt
+        if math.hypot(b.vx, b.vv) > 8.0: # Original: the ball sprite advances one phase per tick while it moves, at any speed (snapshot uses spin / 3).
+            b.spin += 3.0 * ANIM_HZ * dt
         px, gy = w2s(b.wx, b.wv)
         if px < 2.0 or px > FW - 2.0:
             px = clamp(px, 2.0, FW - 2.0)
@@ -240,7 +242,7 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
             tx, tv = o.wx + self.att[o.team] * (1.6 if gk_dive else 1.2), o.wv
             k = 1.0
         else:
-            off = (DRIBBLE_OFF + 1.7 * math.sin(o.stride * 0.62)) if sp > 8 else STANDING_BALL_OFFSET
+            off = (DRIBBLE_OFF + 1.7 * math.sin(o.stride * 2.0944)) if sp > 8 else STANDING_BALL_OFFSET
             tx, tv = o.wx + o.dx * off, o.wv + o.dv * off * 0.8
             k = min(1.0, self.touch_rate(o) * h) # Skill: how tightly the ball follows the dribbler.
             if self.mode == "play" and self.lose_ball_on_turn(o, h): # Skill: a sharp turn can cost a loose touch.
@@ -529,8 +531,8 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
         p.sx, p.sy = w2s(p.wx, p.wv)
         sp = math.hypot(p.vx, p.vv)
         if sp > 9 and p.state != "action":
-            x1, y1 = w2s(p.wx + p.vx * 0.06 * depth_k(p.wv),
-                         p.wv + p.vv * 0.06 * depth_v_k(p.wv, p.wx))
+            x1, y1 = w2s(p.wx + p.vx * 0.06 * depth_k_player(p.wv),
+                         p.wv + p.vv * 0.06 * depth_v_k_player(p.wv, p.wx))
             nd = dir8(x1 - p.sx, y1 - p.sy, True)
             if nd and nd != p.face and p.face_t <= 0:
                 p.face, p.face_t = nd, 0.09
@@ -651,14 +653,17 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
         p.vx += (dvx - p.vx) * k
         p.vv += (dvv - p.vv) * k
         sp = math.hypot(p.vx, p.vv)
-        kk = depth_k(p.wv)
-        kv = depth_v_k(p.wv, p.wx)
+        ox, oy = p.sx, p.sy # Screen position before the step: used to tell real movement from running against a wall.
+        kk = depth_k_player(p.wv)
+        kv = depth_v_k_player(p.wv, p.wx)
         p.wx += p.vx * dt * kk
         p.wv += p.vv * dt * kv
         self.clamp_player(p, dt)
         self.taker_watchdog(p, rs, dt, sp)
-        p.stride += sp * dt
         self.post_move(p)
+        moved = math.hypot(p.sx - ox, p.sy - oy)
+        if moved > 6.0: # Teleport (restart, substitution, reposition): not a step.
+            moved = 0.0
         if rs is not None and rs.get("taker") is p and rs.get("kind") in ("free", "penalty"):
             p.face = "E" if self.att[p.team] > 0 else "W"
             p.dx, p.dv = float(self.att[p.team]), 0.0
@@ -670,11 +675,13 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
             seq = action_sids(p.team, "cele", "E")
             p.cele_t += dt
             p.sid = seq[int(p.cele_t / 0.11) % len(seq)]
-        elif sp > 9:
+        elif sp > 9 and moved > 5.0 * dt: # Legs run only while the player really moves (not against a wall or a pin).
+            run_face = self.__dict__.setdefault("_run_face", {})
+            p.stride = run_stride_step(p.stride, p.still > 0.0, run_face.get(id(p), p.face) != p.face, dt, moved)
+            run_face[id(p)] = p.face
             p.still = 0.0
             p.settled = False
-            cyc = run_cycle(p.team, p.face)
-            p.sid = cyc[int(p.stride / 4.6) % len(cyc)]
+            p.sid = run_sid(p.team, p.face, p.stride)
         else:
             p.still += dt
             if self.mode != "play" and p.still > 0.15:
@@ -701,8 +708,7 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
             seq = action_sids(p.team, "fall", side)
         elif key == "kick" and kw.get("kind", "pass") == "pass" and not kw.get("tackle") and not kw.get("special") \
                 and kw.get("power", 1.0) > 0.0:
-            cyc = run_cycle(p.team, "E" if side == "E" else "W")
-            seq = [cyc[0], cyc[1], cyc[0]]
+            seq = [team_sprite_offset(p.team) + k for k in KICK_LEAD["E" if side == "E" else "W"]]
         else:
             seq = action_sids(p.team, key, side)
         if kw.get("repeat"):

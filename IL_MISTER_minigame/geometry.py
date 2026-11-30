@@ -224,6 +224,40 @@ def depth_v_k(v, x=None): # Match vertical movement speed to horizontal speed at
     return k
 
 
+PLAYER_DEPTH_EXP = 1.0 # Depth compensation for player RUNNING only. 1.0 = constant screen speed (original replay: max 2 px/tick at every depth); DEPTH_EXP (0.5) gave 42-61 px/s. Set to DEPTH_EXP to restore the old behaviour.
+_DKP = {} # Cache of player depth factors indexed by quantized world depth.
+_DVKP = {} # Cache of player vertical factors indexed by quantized field position.
+
+
+def depth_k_player(v): # Like depth_k, with the player exponent.
+    key = int(round(v * 2.0))
+    k = _DKP.get(key)
+    if k is None:
+        k = _DKP[key] = (_PERSP_WREF / persp_width(_persp_y(key / 2.0))) ** PLAYER_DEPTH_EXP
+    return k
+
+
+def depth_v_k_player(v, x=None): # Like depth_v_k, with the player exponent: vertical screen speed equals horizontal.
+    if x is None:
+        x = L * 0.5
+    elif x < 0.0:
+        x = 0.0
+    elif x > L:
+        x = L
+    key = int(x * 2.0 + 0.5) * 8192 + int(v * 2.0 + 2048.5)
+    k = _DVKP.get(key)
+    if k is None:
+        x0, v0 = (key >> 13) / 2.0, ((key & 8191) - 2048) / 2.0
+        left_x, left_y = persp_from_world(x0 - 0.5, v0)
+        right_x, right_y = persp_from_world(x0 + 0.5, v0)
+        top_x, top_y = persp_from_world(x0, v0 - 0.5)
+        bottom_x, bottom_y = persp_from_world(x0, v0 + 0.5)
+        horizontal_scale = math.hypot(right_x - left_x, right_y - left_y)
+        vertical_scale = math.hypot(bottom_x - top_x, bottom_y - top_y)
+        k = _DVKP[key] = depth_k_player(v0) * horizontal_scale / max(vertical_scale, 1e-9)
+    return k
+
+
 def seg_dist(px, py, ax, ay, bx, by): # Calculate the minimum distance between a point and a line segment.
     dx, dy = bx - ax, by - ay
     l2 = dx * dx + dy * dy

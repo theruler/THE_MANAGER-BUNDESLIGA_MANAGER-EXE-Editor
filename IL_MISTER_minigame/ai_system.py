@@ -4,7 +4,8 @@ import time
 
 from ball_model import step_ball_physics
 from game_utils import clamp, unit
-from geometry import BOX_D, BOX_V0, BOX_V1, GOAL_H, HALF_MOUTH, L, PITCH_W, POST_T, seg_dist, V_BOT, V_GC, V_TOP
+from geometry import (BOX_D, BOX_V0, BOX_V1, GOAL_H, HALF_MOUTH, L, PITCH_W, POST_T, depth_k_player, seg_dist, V_BOT, V_GC,
+                      V_TOP)
 from i18n import tr
 from match_config import (AERIAL_BACK_MAX, AERIAL_CLEAR_DIST, AERIAL_EDGE, BICYCLE_MIN_Z, DIVE_HEADER_MAX,
                           DIVE_HEADER_MIN, DIVE_HEADER_REACH, FWD_GOAL_MARGIN, FWD_LEAD_MAX, FWD_LEAD_MIN,
@@ -213,7 +214,7 @@ class AIMixin: # AI decisions for player selection, tactics, goalkeepers, restar
                     x, v = self.ball_pred(t)
                     v = clamp(v, V_TOP + 1.0, V_BOT - 1.0)
                     run = math.hypot(x - p.wx, v - p.wv)
-                    need = run / p.speed + SAVE_REACTION
+                    need = run / (p.speed * depth_k_player(p.wv)) + SAVE_REACTION # Real world speed = speed * depth factor.
                     if need <= t + SAVE_SLACK:
                         if run <= SAVE_MAX_RUN and (best is None or need < best[0]):
                             best = (need, p, (x, v, t))
@@ -328,7 +329,7 @@ class AIMixin: # AI decisions for player selection, tactics, goalkeepers, restar
             if rs is None:
                 elig = [p for p in cands if self.in_zone(p, px, pv, 0.05, 0.08)]
                 roam = not elig
-                sc = sorted(elig or cands, key=lambda q: math.hypot(q.wx - px, q.wv - pv) / q.speed)
+                sc = sorted(elig or cands, key=lambda q: math.hypot(q.wx - px, q.wv - pv) / (q.speed * depth_k_player(q.wv)))
                 if sc:
                     sc[0].tag, sc[0].roam = "chase", roam
                     pool.remove(sc[0])
@@ -373,7 +374,7 @@ class AIMixin: # AI decisions for player selection, tactics, goalkeepers, restar
         d = self.att[p.team]
         poss = own is not None and own.team == p.team
         if own is None and b.intended is p:
-            T = clamp(math.hypot(b.wx - p.wx, b.wv - p.wv) / p.speed, 0.1, 1.4)
+            T = clamp(math.hypot(b.wx - p.wx, b.wv - p.wv) / (p.speed * depth_k_player(p.wv)), 0.1, 1.4)
             if b.z > 3:
                 T = min(T, self.land_time() + 0.05)
             p.tx, p.tv = self.ball_pred(T)
@@ -385,7 +386,7 @@ class AIMixin: # AI decisions for player selection, tactics, goalkeepers, restar
                 self.ai_save_ball(p)
             elif tag == "chase":
                 dist = math.hypot(b.wx - p.wx, b.wv - p.wv)
-                T = clamp(dist / p.speed * 0.8, 0.05, 0.9)
+                T = clamp(dist / (p.speed * depth_k_player(p.wv)) * 0.8, 0.05, 0.9)
                 if b.z > 3:
                     T = min(max(T, 0.2), self.land_time() + 0.05)
                 p.tx, p.tv = self.ball_pred(T)

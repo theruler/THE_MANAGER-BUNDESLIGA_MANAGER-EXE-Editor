@@ -8,45 +8,21 @@ from geometry import (
     Y_OFFSET,
 )
 from i18n import tr
-from sprite_data import BALL_ROT
+from sprite_data import ANIM_HZ, BALL_ROT
 
 
 REPLAY_MAX_SECS = 20 # Maximum number of recent match seconds retained in the replay buffer.
-
-
 TORE_SIG = b"BM-Ed1.3-WK\0" # TORE file signature; keep unchanged unless intentionally changing format compatibility.
-
-
 TORE_N_REC = 27 # TORE record layout constant; change only with matching encoder and decoder updates.
-
-
-TORE_FPS = 20 # Frame rate used for TORE replay serialization.
-
-
+TORE_FPS = int(round(ANIM_HZ)) # Replay frame rate = animation tick: each exported frame advances one phase, as in the original.
 TORE_CAM_DEAD = (4, 3) # TORE camera dead-zone values stored for replay compatibility.
-
-
 TORE_CAM_STEP = (22, 3) # TORE camera movement increments stored for replay compatibility.
-
-
 TORE_LEAD_SECS = 1.0 # Seconds of context retained before a replay event.
-
-
 TORE_MAX_FRAMES = 256 # Maximum number of frames accepted in one TORE record.
-
-
 TORE_RANK = {"S": 0, "B": 1, "P": 2, "L": 3, "R": 3} # Sprite-class ordering used to serialize overlapping replay records.
-
-
 TORE_GOAL_Y = 28 # Goal-line coordinate encoded into normalized TORE frames.
-
-
 DE_MAP = {"[": "\u00c4", "\\": "\u00d6", "]": "\u00dc", "{": "\u00e4", "|": "\u00f6", "}": "\u00fc"} # Character substitutions for German text in TORE files.
-
-
 DE_TABLE = {ord(k): v for k, v in DE_MAP.items()} # Precomputed Unicode translation table for the German TORE mapping.
-
-
 DE_INV = {v: k for k, v in DE_MAP.items()} # Reverse translation table used when writing German TORE text.
 
 

@@ -27,7 +27,7 @@ SIM_COOLDOWN = 8.0 # Game seconds during which a repeated dive / protest counts 
 # ---- Player, ball and goalkeeper physics ----
 BALL_GRAVITY = 150.0 # Gravity applied to the ball in world units per second squared.
 STANDING_BALL_OFFSET = 4.5 # World units between a stationary player's anchor and the ball at his feet.
-PLAYER_SPEED = 52.0 # Base maximum movement speed for outfield players.
+PLAYER_SPEED = 40.0 # Base maximum movement speed for outfield players (screen px/s at ANIM_HZ = 20: the original runs 2 px per tick; it was 52, with depth-dependent 42-61 px/s).
 TAKER_STALL_SECS = 1.0 # Time without progress before a restart taker switches to unstick mode.
 TAKER_UNSTICK_SECS = 2.5 # Duration of the faster restart-taker unstick mode.
 TAKER_UNSTICK_K = 1.3 # Speed multiplier while a restart taker is unsticking.

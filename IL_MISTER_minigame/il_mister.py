@@ -683,24 +683,25 @@ class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, singl
         tx, tv = self.visible_pos((tx, tv), 16.0) # Target well inside the screen edges: the final edge clamp must never pull him sideways.
         dx, dv = tx - r.wx, tv - r.wv
         dist = math.hypot(dx, dv)
-        spd = 48.0 * min(1.0, max(0.35, dist / 20.0)) # Never creep: a minimum walking pace until the target is reached.
+        spd = match_config.PLAYER_SPEED * min(1.0, max(0.35, dist / 20.0)) # Never creep: a minimum walking pace until the target is reached.
         if dist > 30.0:
-            spd = 48.0 * min(1.7, 1.0 + (dist - 30.0) / 50.0) # Far away (corner on the opposite side): jog so he arrives in time, never teleports.
+            spd = match_config.PLAYER_SPEED * min(1.7, 1.0 + (dist - 30.0) / 50.0) # Far away (corner on the opposite side): jog so he arrives in time, never teleports.
         if dist > 0.8:
             r.vx += (dx / dist * spd - r.vx) * min(1.0, 6 * dt)
             r.vv += (dv / dist * spd - r.vv) * min(1.0, 6 * dt)
         else:
             r.vx *= 0.8
             r.vv *= 0.8
-        r.wx += r.vx * dt * geometry.depth_k(r.wv)
-        r.wv = game_utils.clamp(r.wv + r.vv * dt * geometry.depth_v_k(r.wv, r.wx), geometry.V_MIN_P, geometry.V_MAX_P)
+        r.wx += r.vx * dt * geometry.depth_k_player(r.wv)
+        r.wv = game_utils.clamp(r.wv + r.vv * dt * geometry.depth_v_k_player(r.wv, r.wx), geometry.V_MIN_P, geometry.V_MAX_P)
         px, gy = geometry.w2s(r.wx, r.wv)
         if px < 6.5 or px > geometry.FW - 6.5:
             r.wx = geometry.s2w(game_utils.clamp(px, 6.5, geometry.FW - 6.5), gy)[0]
             px, gy = geometry.w2s(r.wx, r.wv)
         r.sx, r.sy = px, gy
         sp = math.hypot(r.vx, r.vv)
-        r.stride += sp * dt
+        if sp > 2.5: # Same rule as the players: one animation phase per tick while moving (original replay: referee too).
+            r.stride += dt * sprite_data.ANIM_HZ
         if r.face_t > 0:
             r.face_t -= dt
         if r.card and self.foul:
@@ -709,14 +710,14 @@ class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, singl
             if nd and r.face_t <= 0:
                 r.face, r.face_t = nd, 0.2
         elif sp > 2.5:
-            x1, y1 = geometry.w2s(r.wx + r.vx * 0.06 * geometry.depth_k(r.wv),
-                         r.wv + r.vv * 0.06 * geometry.depth_v_k(r.wv, r.wx))
+            x1, y1 = geometry.w2s(r.wx + r.vx * 0.06 * geometry.depth_k_player(r.wv),
+                         r.wv + r.vv * 0.06 * geometry.depth_v_k_player(r.wv, r.wx))
             nd = game_utils.dir8(x1 - px, y1 - gy, True)
             if nd and nd != r.face and r.face_t <= 0:
                 r.face, r.face_t = nd, 0.12
         if sp > 2.5:
             cyc = sprite_data.REF_MOVE[r.face] # Any visible movement uses the walking cycle (also while a card is up).
-            r.sid = cyc[int(r.stride / 5.0) % len(cyc)]
+            r.sid = cyc[int(r.stride + 1e-6) % len(cyc)]
         else:
             r.sid = sprite_data.REF_STAND[r.face]
 
@@ -1379,6 +1380,14 @@ class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, singl
         return (ix - cx) * self.zoom, (iy - cy) * self.zoom
 
 
+    def display_snap(self): # Live frame sampled at the animation tick, like the replay file: no leg frame shown without its 2 px step.
+        n = int(round(60.0 / sprite_data.ANIM_HZ))
+        if sprite_data.LIVE_SAMPLE_AT_ANIM_HZ and n > 1 and self.rec and not self.champ_headless:
+            off = (self.tick - 1) % n # self.rec holds one snapshot per tick; the newest one has tick number self.tick - 1.
+            if off < len(self.rec):
+                return self.rec[-1 - off][1]
+        return None
+
     def draw(self): # Render the current frame and delegate graphics to the rendering subsystem.
         if self.mode == "intro":
             self.target = self.screen
@@ -1395,7 +1404,7 @@ class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, singl
         if hide:
             hidden = self.champ_hide_begin()
         try:
-            self.draw_field(rp["frames"][min(rp["i"], len(rp["frames"]) - 1)][1] if rp else None, split)
+            self.draw_field(rp["frames"][min(rp["i"], len(rp["frames"]) - 1)][1] if rp else self.display_snap(), split)
         finally:
             if hide:
                 self.champ_hide_end(hidden)
