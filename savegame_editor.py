@@ -13,7 +13,7 @@ from PIL import Image, ImageTk
 
 import i18n
 
-APP_TITLE = "BMP / THE MANAGER Savegame Editor v1.0.16"
+APP_TITLE = "BMP / THE MANAGER Savegame Editor v1.0.17"
 ICON_FILE = "THE_MANAGER_String_Editor.ico"
 
 def _hex_palette(s: str, scale: int = 1) -> list[tuple[int, int, int]]:
@@ -667,11 +667,13 @@ def _autohide(bar, show):
 # table with in-place cell editing
 class EditableGrid(ttk.Frame):
 
-    def __init__(self, parent, columns, rows=(), height=12, tips=None):
+    def __init__(self, parent, columns, rows=(), height=12, tips=None, always_combos=False):
         super().__init__(parent)
         self.columns = list(columns)
         self.headings = [str(spec[0]) for spec in self.columns]
         self.tips = list(tips or ())
+        self.always_combos = bool(always_combos)
+        self._choice_widgets = {}
         self.header_font = tkfont.Font(root=self, family="Segoe UI", size=7, weight="bold")
         try:
             style = ttk.Style(self)
@@ -702,17 +704,22 @@ class EditableGrid(ttk.Frame):
             self.tree.column(cid, width=max(36, int(spec[1])), minwidth=36,
                              anchor=spec[2] if len(spec) > 2 else "center", stretch=False)
         self.tree.grid(row=1, column=0, sticky="nsew")
-        vsb = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
-        hsb = ttk.Scrollbar(self, orient="horizontal", command=self.tree.xview)
+        vsb = ttk.Scrollbar(self, orient="vertical", command=self._yview)
+        hsb = ttk.Scrollbar(self, orient="horizontal", command=self._xview)
         auto_yset = _autohide(vsb, lambda: vsb.grid(row=1, column=1, sticky="ns"))
         auto_xset = _autohide(hsb, lambda: hsb.grid(row=2, column=0, sticky="ew"))
+
+        def sync_yview(first, last):
+            auto_yset(first, last)
+            self._schedule_choice_positions()
 
         def sync_xview(first, last):
             auto_xset(first, last)
             self.header.xview_moveto(first)
+            self._schedule_choice_positions()
 
         self.tree.configure(
-            yscrollcommand=auto_yset,
+            yscrollcommand=sync_yview,
             xscrollcommand=sync_xview)
         self.rowconfigure(1, weight=1)
         self.columnconfigure(0, weight=1)
@@ -721,8 +728,64 @@ class EditableGrid(ttk.Frame):
         self.tree.bind("<Double-1>", self._on_double)
         self.tree.bind("<Return>", self._on_return)
         self.tree.bind("<F2>", self._on_return)
+        self.tree.bind("<Configure>", lambda _e: self._schedule_choice_positions(), add="+")
         self.bind("<Destroy>", self._on_destroy, add="+")
         self.set_rows(rows)
+
+    def _xview(self, *args):
+        self.tree.xview(*args)
+        self._schedule_choice_positions()
+
+    def _yview(self, *args):
+        self.tree.yview(*args)
+        self._schedule_choice_positions()
+
+    def _schedule_choice_positions(self):
+        if self.always_combos and self.winfo_exists():
+            try:
+                self.after_idle(self._position_choice_widgets)
+            except tk.TclError:
+                pass
+
+    def _build_choice_widgets(self):
+        if not self.always_combos:
+            return
+        for row_index, row in enumerate(self.rows):
+            for col_index, cell in enumerate(row):
+                if not isinstance(cell, Ch):
+                    continue
+                var = tk.StringVar(value=cell.text())
+                combo = ttk.Combobox(self.tree, textvariable=var, values=cell.options,
+                                     state="readonly")
+                combo.bind("<<ComboboxSelected>>",
+                           lambda _e, r=row_index, c=col_index, w=combo:
+                           self._commit_choice(r, c, w))
+                self._choice_widgets[(row_index, col_index)] = (combo, var)
+        self._schedule_choice_positions()
+
+    def _commit_choice(self, row, col, combo):
+        if row >= len(self.rows) or col >= len(self.rows[row]):
+            return
+        cell = self.rows[row][col]
+        if isinstance(cell, Ch) and cell.commit(combo.get()):
+            combo.set(cell.text())
+            self._refresh_row(row)
+
+    def _position_choice_widgets(self):
+        if not self.always_combos or not self.winfo_exists():
+            return
+        try:
+            self.tree.update_idletasks()
+            for (row, col), (combo, _var) in self._choice_widgets.items():
+                bbox = self.tree.bbox(str(row), f"#{col + 1}")
+                if bbox:
+                    x, y, width, height = bbox
+                    combo.place(x=x, y=y, width=width, height=height)
+                    combo.lift()
+                else:
+                    combo.place_forget()
+        except tk.TclError:
+            pass
 
     def _fit_columns(self):
         """Fit each column to its widest heading line or displayed cell value."""
@@ -747,8 +810,12 @@ class EditableGrid(ttk.Frame):
             value_width = 0
             for row in self.rows:
                 if col < len(row):
-                    value_width = max(value_width, measure(self.value_font, value_cache,
-                                                           self._display(row[col])))
+                    cell = row[col]
+                    candidates = (cell.options if self.always_combos and isinstance(cell, Ch)
+                                  else (self._display(cell),))
+                    for candidate in candidates:
+                        value_width = max(value_width, measure(self.value_font, value_cache,
+                                                               candidate))
             # Widths are content-driven: the old design-time width is only a
             # fallback for the initial Treeview construction, not a minimum.
             widths.append(max(36, heading_width, value_width) + 18)
@@ -777,6 +844,7 @@ class EditableGrid(ttk.Frame):
         # widget width to total_width makes Tk request the entire virtual width
         # from its parent and can make wide tables expand the whole window.
         self.header.configure(scrollregion=(0, 0, total_width, self.header_height))
+        self._schedule_choice_positions()
 
     def _schedule_tip(self, event, text):
         self._cancel_tip_job()
@@ -849,21 +917,32 @@ class EditableGrid(ttk.Frame):
 
     def set_rows(self, rows):
         self._finish(False)
+        for combo, _var in self._choice_widgets.values():
+            combo.destroy()
+        self._choice_widgets.clear()
         self.rows = [list(r) for r in rows]
         self.tree.delete(*self.tree.get_children())
         for i, row in enumerate(self.rows):
             self.tree.insert("", "end", iid=str(i), values=[self._display(c) for c in row])
         self._fit_columns()
+        self._build_choice_widgets()
         self.tree.xview_moveto(0)
         self.header.xview_moveto(0)
+        self._schedule_choice_positions()
 
     def refresh_all(self):
         for i in range(len(self.rows)):
             self._refresh_row(i)
         self._fit_columns()
+        self._schedule_choice_positions()
 
     def _refresh_row(self, i):
         self.tree.item(str(i), values=[self._display(c) for c in self.rows[i]])
+        if self.always_combos:
+            for col, cell in enumerate(self.rows[i]):
+                item = self._choice_widgets.get((i, col))
+                if item and isinstance(cell, Ch):
+                    item[0].set(cell.text())
 
     def _on_double(self, ev):
         if self.tree.identify_region(ev.x, ev.y) != "cell":
@@ -871,14 +950,17 @@ class EditableGrid(ttk.Frame):
         iid = self.tree.identify_row(ev.y)
         col = int(self.tree.identify_column(ev.x)[1:]) - 1
         if iid:
-            self.begin_edit(int(iid), col)
+            row = int(iid)
+            if self.always_combos and isinstance(self.rows[row][col], Ch):
+                return
+            self.begin_edit(row, col)
 
     def _on_return(self, _ev):
         sel = self.tree.selection()
         if sel:
             row = int(sel[0])
             for c, cell in enumerate(self.rows[row]):
-                if isinstance(cell, E):
+                if isinstance(cell, E) and not (self.always_combos and isinstance(cell, Ch)):
                     self.begin_edit(row, c)
                     break
         return "break"
@@ -888,7 +970,7 @@ class EditableGrid(ttk.Frame):
         if row >= len(self.rows) or col >= len(self.rows[row]):
             return
         cell = self.rows[row][col]
-        if not isinstance(cell, E):
+        if not isinstance(cell, E) or (self.always_combos and isinstance(cell, Ch)):
             return
         iid = str(row)
         self.tree.selection_set(iid)
@@ -967,7 +1049,8 @@ class EditableGrid(ttk.Frame):
                     return
                 c = -1 if step > 0 else len(self.rows[r])
                 continue
-            if isinstance(self.rows[r][c], E):
+            cell = self.rows[r][c]
+            if isinstance(cell, E) and not (self.always_combos and isinstance(cell, Ch)):
                 self.begin_edit(r, c)
                 return
 
@@ -1990,7 +2073,7 @@ class SavegamePanel(ttk.Frame):
         body.columnconfigure(1, weight=1)
         sizes = _tl("lists.sizes")
         grades = [T("lists.grade_1"), "2", "3", "4", "5", T("lists.grade_6")]
-        amp = self._labeled(body, T("std.expansions"), row=0, column=0, columnspan=2, sticky="ew",
+        amp = self._labeled(body, T("std.expansions"), row=0, column=0, sticky="nw",
                             padx=10, pady=(10, 5))
         top = ttk.Frame(amp)
         top.pack(anchor="w", pady=(0, 6))
@@ -2008,7 +2091,115 @@ class SavegamePanel(ttk.Frame):
         c = _tl("std.exp_cols")
         EditableGrid(amp, [(c[0], 150, "w"), (c[1], 110), (c[2], 120), (c[3], 130)], rows,
                      height=7, tips=[_tip("stadium_item"), _tip("current_value"),
-                                    _tip("work_in_progress"), _tip("days_remaining")]).pack(anchor="w")
+                                    _tip("work_in_progress"), _tip("days_remaining")],
+                     always_combos=True).pack(anchor="w")
+
+        # Visual stadium preview; VGA assets are read from PIC/ near the savegame folder.
+        preview = self._labeled(body, "Stadium preview", row=0, column=1, sticky="nw",
+                               padx=10, pady=(10, 5))
+        pic_dir = self._pic_dir()
+        preview_w, preview_h = 459, 315  # 3x original size; keeps the VGA aspect ratio.
+        preview_canvas = tk.Canvas(preview, width=preview_w, height=preview_h,
+                                  background="#000000", highlightthickness=0)
+        preview_canvas.pack()
+        vga_cache = {}
+
+        def vga(name):
+            if name not in vga_cache:
+                path = os.path.join(pic_dir, name) if pic_dir else ""
+                vga_cache[name] = load_vga_image_safe(path) if path else None
+            return vga_cache[name]
+
+        atlas = vga("40.VGA")
+        atlas_rgba = None
+        if atlas is not None:
+            atlas_rgba = atlas.convert("RGBA")
+            # Build the mask from palette indices; Image.point() on mode P
+            # maps through the palette and does not preserve the index values.
+            alpha = Image.new("L", atlas.size)
+            alpha.putdata([0 if px == 0 else 255 for px in atlas.getdata()])
+            atlas_rgba.putalpha(alpha)
+
+        def update_stadium_preview():
+            preview_canvas.delete("all")
+            cap = self.sf.rd(o + 350, "i32") + self.sf.rd(o + 358, "i32")
+            rank = int(cap > 14000) + int(cap > 34000) + int(cap > 54000)
+            cond = self.sf.rd(o + 390, "i32")
+            variant = 0 if cond >= 5 else 1 if cond >= 3 else 2
+            base_no = 9 + 3 * rank + variant
+            base = vga(f"{base_no}.VGA")
+
+            canvas_img = Image.new("RGBA", (153, 105), (0, 0, 0, 255))
+            if base is not None:
+                # Coordinate identiche al renderer originale: immagine 138x81 in (7, 16).
+                canvas_img.alpha_composite(base.crop((0, 0, 138, 81)).convert("RGBA"), (9, 16))
+
+            if atlas_rgba is not None:
+                # 40.VGA: tre gruppi di colore, con passo 51 px per i riflettori.
+                cond_x = variant * 51
+                # Valore 1 = piccolo, 2 = medio, 3 = grande.
+                # Coordinate sorgente: x, y, larghezza, altezza.
+                # Ogni riflettore occupa un frame completo 16x37 in 40.VGA.
+                # I tre frame sono disposti da grande a piccolo nell'atlante;
+                # il campo MAN è invece ordinato piccolo, medio, grande.
+                projector_sizes = (
+                    (34, 0, 16, 37),
+                    (17, 0, 16, 37),
+                    (0, 0, 16, 37),
+                )
+                light_value = self.sf.rd(o + 374, "i32")
+                if 1 <= light_value <= 3:
+                    sx, sy, w, h = projector_sizes[light_value - 1]
+                    top = 51 - h
+                    src = atlas_rgba.crop((cond_x + sx, sy,
+                                           cond_x + sx + w, sy + h))
+                    left = src
+                    right = src.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+                    canvas_img.alpha_composite(left, (25 - w // 2, top))
+                    canvas_img.alpha_composite(right, (127 - w // 2, top))
+
+                # Le tre dimensioni del megaschermo hanno coordinate e passo colore propri.
+                board_sizes = (
+                    (8, 45, 17, 15),
+                    (5, 63, 22, 19),
+                    (1, 84, 30, 20),
+                )
+                board_value = self.sf.rd(o + 382, "i32")
+                if 1 <= board_value <= 3:
+                    sx, sy, w, h = board_sizes[board_value - 1]
+                    board = atlas_rgba.crop((sx + variant * 33, sy,
+                                             sx + variant * 33 + w, sy + h))
+                    canvas_img.alpha_composite(board, (77 - w // 2, 35 - h))
+
+            display = ImageTk.PhotoImage(
+                canvas_img.resize((preview_w, preview_h), Image.Resampling.NEAREST))
+            preview_canvas.image = display
+            preview_canvas.create_image(0, 0, image=display, anchor="nw")
+            if base is None:
+                missing = f"PIC non trovata" if not pic_dir else f"File {base_no}.VGA non trovato"
+                preview_canvas.create_text(preview_w // 2, preview_h // 2, fill="#FFFFFF",
+                                            text=missing, justify="center")
+            elif atlas_rgba is None:
+                preview_canvas.create_text(8, preview_h - 8, anchor="sw", fill="#FFFFFF",
+                                            text="40.VGA non trovato")
+            preview_canvas.create_text(8, 8, anchor="nw", fill="#FFFFFF",
+                text=f"{cap:,}  |  {T('std.condition')}: {cond}  |  VGA {base_no}")
+
+        def fit_stadium_preview():
+            # Match the left expansion frame's height without distorting the image.
+            try:
+                amp.update_idletasks()
+                target_h = max(315, amp.winfo_reqheight() - 36)
+                preview_w = round(target_h * 153 / 105)
+                preview_h = target_h
+                preview_canvas.configure(width=preview_w, height=preview_h)
+                update_stadium_preview()
+            except Exception as exc:
+                preview_canvas.delete("all")
+                preview_canvas.create_text(8, 8, anchor="nw", fill="#FFFFFF",
+                                           text=f"Preview non disponibile: {exc}")
+
+        preview.after_idle(fit_stadium_preview)
 
         aff = self._labeled(body, T("std.attendance"), row=1, column=0, columnspan=2, sticky="ew",
                             padx=10, pady=5)
@@ -2023,6 +2214,14 @@ class SavegamePanel(ttk.Frame):
             n = self.sf.rd(o + 476, 'u16')
             return f"{self.sf.rd(o + 484, 'i32') / n:,.0f}" if n else "–"
         self._field(aff, 1, T("std.avg_att"), self._live_label(aff, avg_att), col=1)
+
+        try:
+            update_stadium_preview()
+        except Exception as exc:
+            preview_canvas.delete("all")
+            preview_canvas.create_text(8, 8, anchor="nw", fill="#FFFFFF",
+                                      text=f"Preview non disponibile: {exc}")
+        self._live.append(update_stadium_preview)
 
     def _choice_cell(self, off, labels, base):
         buf = self.sf.buf
@@ -2040,7 +2239,7 @@ class SavegamePanel(ttk.Frame):
                     self._changed()
                     return True
             return False
-        return E(get, set_)
+        return Ch(get, set_, labels)
 
     def _loan_date(self, b_day, b_year):
         buf = self.sf.buf
