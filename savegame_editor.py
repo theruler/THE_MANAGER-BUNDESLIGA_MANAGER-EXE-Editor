@@ -2117,7 +2117,8 @@ class SavegamePanel(ttk.Frame):
             # Build the mask from palette indices; Image.point() on mode P
             # maps through the palette and does not preserve the index values.
             alpha = Image.new("L", atlas.size)
-            alpha.putdata([0 if px == 0 else 255 for px in atlas.getdata()])
+            pixels = atlas.get_flattened_data() if hasattr(atlas, "get_flattened_data") else atlas.getdata()
+            alpha.putdata([0 if px == 0 else 255 for px in pixels])
             atlas_rgba.putalpha(alpha)
 
         def update_stadium_preview():
