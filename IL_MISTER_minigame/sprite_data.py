@@ -27,7 +27,7 @@ DEFAULT_ACTIONS = { # Fallback frame sequences; E/W are ordered frames; travel m
     "ball": {"rotation": [142, 143, 144]},
 }
 ANIM_HZ = 20.0 # Original engine tick: one animation phase per tick (players AND ball). Keep it a divisor of 60 so replay frames and phases stay locked (20 -> 3 ticks).
-LIVE_SAMPLE_AT_ANIM_HZ = True # Live view shows the same ANIM_HZ-sampled frames as the replay file (sprite and position change together, 1 phase per visible step). False = every 1/60 s update is shown.
+LIVE_SAMPLE_AT_ANIM_HZ = False # (True makes the live view update only 20 times per game second: at the default 1x that is 10 steps per real second, visibly jerky.) Live view shows the same ANIM_HZ-sampled frames as the replay file (sprite and position change together, 1 phase per visible step). False = every 1/60 s update is shown.
 RUN_ANIM_BY_DIST = False # False = original behaviour (legs follow time, even at 1 px/tick). True = legs follow the pixels walked (no skating, but not the original feel).
 RUN_STRIDE_PX = 2.0 # Only used when RUN_ANIM_BY_DIST is True: screen pixels per phase (the original walks ~2 px per tick).
 DIRS = ["E", "NE", "N", "NW", "W", "SW", "S", "SE"] # Supported eight-way movement directions and their ordering.
