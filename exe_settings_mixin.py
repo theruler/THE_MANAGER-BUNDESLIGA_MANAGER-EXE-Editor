@@ -1,6 +1,8 @@
 from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk
+from charmap import CharmapEncodeError, charmap_decode, charmap_encode
+from exe_handler import EXE_FONT_PROFILES
 from vga_editor import _PAL_NORMAL20
 
 class _YearMixin:
@@ -1148,7 +1150,738 @@ class _SustMixin:
         self._update_save_state()
 
 
-class ExeSettingsMixin(_YearMixin, _RegionMixin, _PointsMixin, _SustMixin, _20TeamsMixin, _GoalFramesMixin, _WdlMixin, _MatchFlagMixin):
+class _CreditsMixin:
+
+    _CREDITS_GROUP_LABELS = (
+        ("top_labels", "Top labels"),
+        ("top_names", "Top names"),
+        ("labels", "Labels"),
+        ("names", "Names"),
+    )
+    _CREDITS_FONT_CHOICES = ("1 - FLOW", "2 - MICRO4")
+
+    def _credits_config(self):
+        if not self._supported_loaded():
+            return None
+        config = self.profile.get("credits")
+        return config if isinstance(config, dict) else None
+
+    def _credits_file_offset(self, ds_offset):
+        config = self._credits_config()
+        if config is None:
+            return None
+        ds_start = self.profile.get("ds_start")
+        if not isinstance(ds_start, int):
+            return None
+        offset = ds_start + int(ds_offset)
+        if offset < 0 or offset >= len(self.exe_data):
+            return None
+        return offset
+
+    def _credits_font_name(self, value):
+        config = self._credits_config()
+        if config is None:
+            return None
+        for name, font_value in config.get("font_values", {}).items():
+            if int(font_value) == int(value):
+                return name
+        return None
+
+    def _credits_font_value(self, font_name):
+        config = self._credits_config()
+        if config is None:
+            return None
+        return config.get("font_values", {}).get(font_name)
+
+    def _credits_font_bytes(self, font_name):
+        if not self.profile_name or font_name not in EXE_FONT_PROFILES.get(self.profile_name, {}).get("fonts", {}):
+            raise CharmapEncodeError(f"Font profile unavailable: {font_name}")
+        font_profile = EXE_FONT_PROFILES[self.profile_name]["fonts"][font_name]
+        first = int(font_profile.get("ascii_start", 0x20))
+        count = int(font_profile.get("num_ptrs", 95))
+        return set(range(first, first + count))
+
+    def _credits_charmap(self, font_name):
+        charmap = {}
+        try:
+            charmap.update(self._game_cfg().get("charmaps", {}).get(font_name, {}))
+        except Exception:
+            pass
+        config = self._credits_config() or {}
+        charmap.update(config.get("charmap_overrides", {}))
+        return charmap
+
+    def _credits_decode(self, raw_xored, font_name):
+        key = int(self._credits_config()["xor_key"])
+        raw = bytes(value ^ key for value in raw_xored)
+        return charmap_decode(raw, self._credits_charmap(font_name))
+
+    def _credits_encode(self, text, font_name):
+        if "\x00" in text or "\r" in text or "\n" in text:
+            raise CharmapEncodeError("NUL and line breaks are not allowed in a Credits string")
+        encoded = charmap_encode(
+            text,
+            self._credits_charmap(font_name),
+            allowed_bytes=self._credits_font_bytes(font_name),
+        )
+        key = int(self._credits_config()["xor_key"])
+        return bytes(value ^ key for value in encoded) + b"\x00"
+
+    @staticmethod
+    def _credits_read_terminated(data, start, limit):
+        if start < 0 or limit > len(data) or start >= limit:
+            raise ValueError("Credits string range is outside the EXE")
+        end = data.find(b"\x00", start, limit)
+        if end < 0:
+            raise ValueError(f"Unterminated Credits string at {start:#x}")
+        return bytes(data[start:end]), end + 1
+
+    def _credits_legacy_code_matches(self, config):
+        for group_name in config["group_order"]:
+            group = config["groups"][group_name]
+            site = int(group["code_site"])
+            expected = group["legacy_code"]
+            if bytes(self.exe_data[site:site + len(expected)]) != expected:
+                return False
+        return True
+
+    def _credits_packed_code_matches(self, config):
+        labels_group = config["groups"].get("labels", {})
+        count_site = labels_group.get("count_site")
+        if count_site is not None:
+            count_value = int(self.exe_data[int(count_site)])
+            allowed_counts = {
+                int(labels_group.get("legacy_count", labels_group["count"])),
+                int(labels_group["count"]),
+            }
+            if count_value not in allowed_counts:
+                return False
+
+        segment = int(config["data_segment"]).to_bytes(2, "little")
+        helper_ds = int(config["helper_ds"])
+        helper_file = self._credits_file_offset(helper_ds)
+        old_helper_ds = config.get("legacy_helper_ds")
+        old_helper_file = self._credits_file_offset(old_helper_ds) if old_helper_ds is not None else None
+        stable_helper = config["helper_code"]
+        compact_helper = config.get("compact_helper_code", b"")
+        old_helper = config.get("legacy_helper_code", b"")
+
+        candidates = []
+        if (helper_file is not None and
+                bytes(self.exe_data[helper_file:helper_file + len(stable_helper)]) == stable_helper):
+            candidates.append(("stable_names_footer", helper_ds, None, None))
+
+        # FIX6/FIX7 wrote a compact helper containing an unrelocated FAR CALL.
+        # It is accepted for reading only; the next commit rewrites the safe
+        # helper and its original call-site marker.
+        if (helper_file is not None and compact_helper and
+                bytes(self.exe_data[helper_file:helper_file + len(compact_helper)]) == compact_helper):
+            names_group = config["groups"]["names"]
+            names_font_site = int(names_group["code_site"]) + 6
+            names_font_value = int(self.exe_data[names_font_site])
+            names_font = self._credits_font_name(names_font_value)
+            if names_font is not None:
+                candidates.append(("compact_names_font", helper_ds, names_font, names_font_value))
+
+        if (old_helper_file is not None and old_helper and
+                bytes(self.exe_data[old_helper_file:old_helper_file + len(old_helper)]) == old_helper):
+            candidates.append(("legacy", int(old_helper_ds), None, None))
+
+        for variant, candidate_helper_ds, candidate_names_font, names_font_value in candidates:
+            helper_off = candidate_helper_ds.to_bytes(2, "little")
+            all_groups_match = True
+            for group_name in config["group_order"]:
+                group = config["groups"][group_name]
+                site = int(group["code_site"])
+                length = int(group["code_length"])
+                raw = bytes(self.exe_data[site:site + length])
+                if len(raw) != length or raw[0] != 0xB8:
+                    all_groups_match = False
+                    break
+
+                trailing = b"\x90" * (length - (3 + 1 + int(group.get("helper_call_padding", 3)) + 5))
+                if variant in ("stable_names_footer", "compact_names_font"):
+                    if group_name == "names":
+                        if variant == "stable_names_footer":
+                            marker = b"\x57\xBF\x01\x00"
+                        else:
+                            marker = b"\x57\xBF\x01" + bytes((names_font_value,))
+                    else:
+                        marker = b"\x57\x31\xFF"
+                    expected_tail = marker + b"\x1E\x9A" + helper_off + segment + trailing
+                    accepted = (expected_tail,)
+                else:
+                    call_padding = int(group.get("helper_call_padding", 3))
+                    expected_tail = (
+                        b"\x1E" + b"\x90" * call_padding + b"\x9A"
+                        + helper_off + segment + trailing
+                    )
+                    if group_name == "names":
+                        legacy_tail = b"\xB9" + segment + b"\x51\x90\x9A" + helper_off + segment + b"\x90\x90"
+                        previous_fix_tail = (
+                            b"\x1E\x90\x90\x90\x9A" + helper_off + segment + b"\x90\x90\x90"
+                        )
+                        accepted = (expected_tail, legacy_tail, previous_fix_tail)
+                    else:
+                        legacy_tail = b"\xB9" + segment + b"\x51\x9A" + helper_off + segment + b"\x90\x90"
+                        accepted = (expected_tail, legacy_tail)
+
+                if raw[3:] not in accepted:
+                    all_groups_match = False
+                    break
+
+                relocation_site = site + int(group["relocation_delta"])
+                if bytes(self.exe_data[relocation_site:relocation_site + 2]) != segment:
+                    all_groups_match = False
+                    break
+
+            if all_groups_match:
+                self._credits_packed_names_use_footer_font = (variant == "stable_names_footer")
+                self._credits_packed_names_font = candidate_names_font
+                return True
+
+        return False
+
+    def _credits_get_font_selections(self):
+        config = self._credits_config()
+        if config is None:
+            return None
+        sites = config["font_sites"]
+        main_value = self.exe_data[int(sites["main"])]
+        footer_value = self.exe_data[int(sites["footer"])]
+        main_font = self._credits_font_name(main_value)
+        footer_font = self._credits_font_name(footer_value)
+        if main_font is None or footer_font is None:
+            raise ValueError("Unsupported Credits font selector in this EXE")
+        return main_font, footer_font
+
+    def _credits_read_legacy(self, config, main_font, footer_font):
+        texts = {name: [] for name in config["group_order"]}
+        for group_name in config["group_order"]:
+            group = config["groups"][group_name]
+            base = int(group["legacy_start_ds"])
+            stride = int(group["legacy_stride"])
+            slot_size = int(group["legacy_slot_size"])
+            # The fixed-slot format has six lower labels. The editor exposes
+            # seven fields in every format, so the seventh legacy field starts
+            # empty and becomes part of the packed pool on the first edit.
+            read_count = int(group.get("legacy_count", group["count"]))
+            for index in range(read_count):
+                file_start = self._credits_file_offset(base + index * stride)
+                raw, _next = self._credits_read_terminated(
+                    self.exe_data, file_start, file_start + slot_size
+                )
+                texts[group_name].append(self._credits_decode(raw, main_font))
+            while len(texts[group_name]) < int(group["count"]):
+                texts[group_name].append("")
+
+        footer = config["footer"]
+        footer_start = self._credits_file_offset(footer["legacy_start_ds"])
+        raw, _next = self._credits_read_terminated(
+            self.exe_data, footer_start, footer_start + int(footer["legacy_slot_size"])
+        )
+        return texts, self._credits_decode(raw, footer_font)
+
+    def _credits_read_packed(self, config, main_font, footer_font):
+        start = self._credits_file_offset(config["pool_start_ds"])
+        pool_end = self._credits_file_offset(config.get("pool_end_ds", int(config["pool_start_ds"]) + int(config["pool_capacity"])))
+        if start is None or pool_end is None or pool_end != start + int(config["pool_capacity"]):
+            raise ValueError("Credits pool is outside the EXE")
+
+        labels_group = config["groups"].get("labels", {})
+        count_site = labels_group.get("count_site")
+        label_counts = [int(labels_group["count"])]
+        if count_site is not None:
+            stored_count = int(self.exe_data[int(count_site)])
+            allowed_counts = {
+                int(labels_group.get("legacy_count", labels_group["count"])),
+                int(labels_group["count"]),
+            }
+            if stored_count not in allowed_counts:
+                raise ValueError(
+                    f"Unsupported Credits count for labels: {stored_count}"
+                )
+            label_counts = [stored_count] + [
+                value for value in sorted(allowed_counts) if value != stored_count
+            ]
+
+        errors = []
+        names_font = getattr(self, "_credits_packed_names_font", None)
+        if names_font is None:
+            names_font = (
+                footer_font if getattr(self, "_credits_packed_names_use_footer_font", False)
+                else main_font
+            )
+        for labels_count in label_counts:
+            texts = {name: [] for name in config["group_order"]}
+            expected_bases = {}
+            cursor = start
+            try:
+                for group_name in config["group_order"]:
+                    expected_bases[group_name] = cursor - int(self.profile["ds_start"])
+                    group = config["groups"][group_name]
+                    read_count = (
+                        labels_count if group_name == "labels"
+                        else int(group["count"])
+                    )
+                    group_font = names_font if group_name == "names" else main_font
+                    for _index in range(read_count):
+                        raw, cursor = self._credits_read_terminated(
+                            self.exe_data, cursor, pool_end
+                        )
+                        texts[group_name].append(self._credits_decode(raw, group_font))
+                    while len(texts[group_name]) < int(group["count"]):
+                        texts[group_name].append("")
+
+                footer_base = cursor - int(self.profile["ds_start"])
+                raw, cursor = self._credits_read_terminated(
+                    self.exe_data, cursor, pool_end
+                )
+                footer_text = self._credits_decode(raw, footer_font)
+
+                for group_name, expected_base in expected_bases.items():
+                    group = config["groups"][group_name]
+                    site = int(group["code_site"])
+                    actual_base = int.from_bytes(
+                        self.exe_data[site + 1:site + 3], "little"
+                    )
+                    if actual_base != expected_base:
+                        raise ValueError(
+                            f"Credits group base mismatch for {group_name}"
+                        )
+                footer_site = int(config["footer"]["pointer_site"])
+                actual_footer = int.from_bytes(
+                    self.exe_data[footer_site:footer_site + 2], "little"
+                )
+                if actual_footer != footer_base:
+                    raise ValueError("Credits footer pointer does not match the packed pool")
+                if cursor - start > int(config["pool_capacity"]):
+                    raise ValueError("Packed Credits strings exceed their pool")
+                return texts, footer_text
+            except ValueError as exc:
+                errors.append(str(exc))
+
+        raise ValueError(errors[0] if errors else "Invalid packed Credits pool")
+
+    def _credits_current_texts(self):
+        groups = {
+            name: [var.get() for var in vars_]
+            for name, vars_ in self._credits_vars.items()
+        }
+        return groups, self.credits_footer_var.get()
+
+    def _credits_build_payload(self, groups, footer_text, main_font, footer_font, config, names_font=None):
+        payload = bytearray()
+        bases = {}
+        start_ds = int(config["pool_start_ds"])
+        if names_font is None:
+            names_font = footer_font
+        for group_name in config["group_order"]:
+            bases[group_name] = start_ds + len(payload)
+            group = config["groups"][group_name]
+            items = list(groups[group_name])
+            expected_count = int(group["count"])
+            if len(items) > expected_count:
+                raise ValueError(f"Too many Credits strings in {group_name}")
+            items.extend([""] * (expected_count - len(items)))
+            group_font = names_font if group_name == "names" else main_font
+            for text in items:
+                payload.extend(self._credits_encode(text, group_font))
+        footer_base = start_ds + len(payload)
+        payload.extend(self._credits_encode(footer_text, footer_font))
+        capacity = int(config["pool_capacity"])
+        if len(payload) > capacity:
+            raise ValueError(f"POOL_OVERFLOW:{len(payload)}:{capacity}")
+        return bytes(payload), bases, footer_base
+
+    def _credits_code_patch(self, config, groups, footer_base, main_font, footer_font):
+        writes = []
+        segment = int(config["data_segment"]).to_bytes(2, "little")
+        helper_off = int(config["helper_ds"]).to_bytes(2, "little")
+        for group_name in config["group_order"]:
+            group = config["groups"][group_name]
+            base = groups[group_name]
+            site = int(group["code_site"])
+            code_length = int(group["code_length"])
+            # Save DI before using it as a one-call-site marker. The names
+            # loop sets DI=1, all other loops set DI=0; the helper restores DI.
+            if group_name == "names":
+                marker = b"\x57\xBF\x01\x00"  # push di; mov di,1
+            else:
+                marker = b"\x57\x31\xFF"        # push di; xor di,di
+            block = bytearray(b"\xB8" + int(base).to_bytes(2, "little"))
+            block.extend(marker)
+            block.extend(b"\x1E")  # push ds (must follow saved DI)
+            block.extend(b"\x9A" + helper_off + segment)
+            if len(block) > code_length:
+                raise ValueError(f"Invalid Credits call-site patch length for {group_name}")
+            block.extend(b"\x90" * (code_length - len(block)))
+            if len(block) != code_length:
+                raise ValueError(f"Invalid Credits call-site patch length for {group_name}")
+            relocation_site = site + int(group["relocation_delta"])
+            writes.append((site, bytes(block)))
+            writes.append(("relocation", relocation_site))
+
+        footer_site = int(config["footer"]["pointer_site"])
+        writes.append((footer_site, int(footer_base).to_bytes(2, "little")))
+        labels_group = config["groups"].get("labels", {})
+        if labels_group.get("count_site") is not None:
+            writes.append((int(labels_group["count_site"]), int(labels_group["count"])))
+        font_sites = config["font_sites"]
+        writes.append((int(font_sites["main"]), int(self._credits_font_value(main_font))))
+        # This existing selector immediate is read by the names helper before
+        # the lower-names loop and is still executed immediately before footer.
+        writes.append((int(font_sites["footer"]), int(self._credits_font_value(footer_font))))
+        return writes
+
+    def _credits_set_status(self, used=None, error=None):
+        if not hasattr(self, "credits_pool_label"):
+            return
+        config = self._credits_config()
+        capacity = int(config["pool_capacity"]) if config else 0
+        if error:
+            self.credits_pool_label.config(text=error, foreground="#C0392B")
+        elif used is not None:
+            self.credits_pool_label.config(
+                text=self.tr("credits.pool", used=used, capacity=capacity),
+                foreground="#1E8449" if used <= capacity else "#C0392B",
+            )
+
+    def _credits_measure_current(self):
+        config = self._credits_config()
+        if config is None:
+            return None
+        try:
+            main_font = self._credits_font_name(int(self.exe_data[int(config["font_sites"]["main"])]))
+            footer_font = self._credits_font_name(int(self.exe_data[int(config["font_sites"]["footer"])]))
+            groups, footer = self._credits_current_texts()
+            payload, _bases, _footer_base = self._credits_build_payload(
+                groups, footer, main_font, footer_font, config
+            )
+            return len(payload)
+        except Exception:
+            return None
+
+    def _credits_text_changed(self, _event=None):
+        if getattr(self, "_credits_loading", False):
+            return
+        if self._credits_mode not in ("legacy", "packed"):
+            return
+        self._commit_credits()
+
+    def _credits_font_changed(self, _event=None):
+        if getattr(self, "_credits_loading", False):
+            return
+        if self._credits_mode not in ("legacy", "packed"):
+            return
+        main_font = self._credits_combo_to_font(self.credits_main_font_var.get())
+        footer_font = self._credits_combo_to_font(self.credits_footer_font_var.get())
+        if main_font is None or footer_font is None:
+            self._credits_restore_font_vars()
+            return
+        if not self._commit_credits():
+            self._credits_restore_font_vars()
+
+    def _credits_combo_to_font(self, label):
+        return {self.tr("credits.font.flow"): "FLOW.FON", self.tr("credits.font.micro4"): "MICRO4.FON"}.get(label)
+
+    def _credits_font_to_combo(self, font_name):
+        key = "credits.font.flow" if font_name == "FLOW.FON" else "credits.font.micro4"
+        return self.tr(key)
+
+    def _credits_restore_font_vars(self):
+        if getattr(self, "_credits_last_fonts", None):
+            main_font, footer_font = self._credits_last_fonts
+            self.credits_main_font_var.set(self._credits_font_to_combo(main_font))
+            self.credits_footer_font_var.set(self._credits_font_to_combo(footer_font))
+
+    def _commit_credits(self):
+        config = self._credits_config()
+        if config is None or self._credits_mode not in ("legacy", "packed"):
+            return False
+        main_font = self._credits_combo_to_font(self.credits_main_font_var.get())
+        footer_font = self._credits_combo_to_font(self.credits_footer_font_var.get())
+        if main_font is None or footer_font is None:
+            self._credits_set_status(error=self.tr("credits.unsupported"))
+            return False
+
+        groups, footer_text = self._credits_current_texts()
+        try:
+            payload, bases, footer_base = self._credits_build_payload(
+                groups, footer_text, main_font, footer_font, config
+            )
+        except ValueError as exc:
+            message = str(exc)
+            if message.startswith("POOL_OVERFLOW:"):
+                _tag, used, capacity = message.split(":")
+                self._credits_set_status(error=self.tr(
+                    "credits.pool_overflow", used=int(used), capacity=int(capacity)
+                ))
+            else:
+                self._credits_set_status(error=message)
+            self._credits_input_valid = False
+            self._update_save_state()
+            return False
+        except CharmapEncodeError as exc:
+            self._credits_set_status(error=str(exc))
+            self._credits_input_valid = False
+            self._update_save_state()
+            return False
+
+        # All edits are staged first. The four relocation operands already exist
+        # in the original MZ relocation table; no relocation record is added.
+        try:
+            relocation_sites = set(getattr(self, "relocation_sites", ()))
+            for group_name in config["group_order"]:
+                group = config["groups"][group_name]
+                relocation_site = int(group["code_site"]) + int(group["relocation_delta"])
+                if relocation_site not in relocation_sites:
+                    raise ValueError(f"Missing pre-existing MZ relocation at {relocation_site:#x}")
+            code_writes = self._credits_code_patch(
+                config, bases, footer_base, main_font, footer_font
+            )
+
+            new_data = bytearray(self.exe_data)
+            pool_start = self._credits_file_offset(config["pool_start_ds"])
+            pool_end = self._credits_file_offset(config["pool_end_ds"])
+            helper_start = self._credits_file_offset(config["helper_ds"])
+            capacity = int(config["pool_capacity"])
+            if pool_start is None or pool_end != pool_start + capacity:
+                raise ValueError("Credits pool layout is inconsistent")
+            if helper_start is None or helper_start < pool_end:
+                raise ValueError("Credits helper overlaps the Credits pool")
+            if helper_start + len(config["helper_code"]) > len(new_data):
+                raise ValueError("Credits helper is outside the EXE")
+            new_data[pool_start:pool_start + capacity] = payload + b"\x00" * (capacity - len(payload))
+            new_data[helper_start:helper_start + len(config["helper_code"])] = config["helper_code"]
+
+            for item in code_writes:
+                if item[0] == "relocation":
+                    continue
+                offset, value = item
+                if isinstance(value, int):
+                    new_data[offset] = value & 0xFF
+                else:
+                    new_data[offset:offset + len(value)] = value
+
+            # Ensure all patched FAR-call segment words still occupy the
+            # relocation sites already present in the MZ header.
+            for group_name in config["group_order"]:
+                group = config["groups"][group_name]
+                site = int(group["code_site"]) + int(group["relocation_delta"])
+                if bytes(new_data[site:site + 2]) != int(config["data_segment"]).to_bytes(2, "little"):
+                    raise ValueError(f"Credits helper segment mismatch at {site:#x}")
+        except Exception as exc:
+            self._credits_set_status(error=str(exc))
+            self._credits_input_valid = False
+            self._update_save_state()
+            return False
+
+        changed = new_data != self.exe_data
+        self._credits_input_valid = True
+        if changed:
+            self.exe_data[:] = new_data
+            self._credits_mode = "packed"
+            self._credits_packed_names_use_footer_font = True
+            self._credits_packed_names_font = None
+            self._credits_last_fonts = (main_font, footer_font)
+            self._credits_set_status(used=len(payload))
+            self._invalidate_diff_preview("credits-change")
+            self._update_save_state()
+        else:
+            self._credits_last_fonts = (main_font, footer_font)
+            self._credits_set_status(used=len(payload))
+        return True
+
+    def _read_credits_from_exe(self):
+        self._credits_mode = None
+        self._credits_last_fonts = None
+        self._credits_packed_names_use_footer_font = False
+        self._credits_packed_names_font = None
+        self._credits_input_valid = True
+        config = self._credits_config()
+        if config is None:
+            self._sync_credits_widget()
+            return
+        try:
+            fonts = self._credits_get_font_selections()
+            if self._credits_legacy_code_matches(config):
+                mode = "legacy"
+                groups, footer = self._credits_read_legacy(config, *fonts)
+            elif self._credits_packed_code_matches(config):
+                mode = "packed"
+                groups, footer = self._credits_read_packed(config, *fonts)
+            else:
+                raise ValueError(self.tr("credits.unsupported"))
+
+            self._credits_loading = True
+            for group_name in config["group_order"]:
+                for var, text in zip(self._credits_vars[group_name], groups[group_name]):
+                    var.set(text)
+            self.credits_footer_var.set(footer)
+            self.credits_main_font_var.set(self._credits_font_to_combo(fonts[0]))
+            self.credits_footer_font_var.set(self._credits_font_to_combo(fonts[1]))
+            self._credits_mode = mode
+            self._credits_last_fonts = fonts
+            names_font = getattr(self, "_credits_packed_names_font", None)
+            if names_font is None:
+                names_font = (
+                    fonts[1] if mode == "packed" and getattr(self, "_credits_packed_names_use_footer_font", False)
+                    else fonts[0]
+                )
+            self._credits_set_status(used=self._credits_measure_loaded(
+                groups, footer, *fonts, config, names_font=names_font
+            ))
+        except Exception as exc:
+            self._credits_mode = None
+            self._credits_set_status(error=str(exc))
+        finally:
+            self._credits_loading = False
+            self._sync_credits_widget()
+
+    def _credits_measure_loaded(self, groups, footer, main_font, footer_font, config, names_font=None):
+        payload, _bases, _footer_base = self._credits_build_payload(
+            groups, footer, main_font, footer_font, config, names_font=names_font
+        )
+        return len(payload)
+
+    def _sync_credits_widget(self):
+        if not hasattr(self, "credits_container"):
+            return
+        config = self._credits_config()
+        if config is None:
+            self.credits_container.pack_forget()
+            state = tk.DISABLED
+        else:
+            if not self.credits_container.winfo_manager():
+                self.credits_container.pack(side=tk.LEFT, fill=tk.X, expand=True, anchor="n", padx=(0, 8), pady=15)
+            state = tk.NORMAL if self._credits_mode in ("legacy", "packed") else tk.DISABLED
+        combo_state = "readonly" if state == tk.NORMAL else tk.DISABLED
+        for combo in (self.credits_main_font_combo, self.credits_footer_font_combo):
+            combo.config(state=combo_state)
+        for entry in self._credits_entry_widgets:
+            entry.config(state=state)
+        if state == tk.DISABLED and config is not None:
+            if self._credits_mode is None and not self.credits_pool_label.cget("text"):
+                self.credits_pool_label.config(text=self.tr("credits.unsupported"), foreground="#C0392B")
+
+    def _build_credits_widgets(self, parent):
+        self._credits_vars = {name: [] for name, _label in self._CREDITS_GROUP_LABELS}
+        self._credits_entry_widgets = []
+        self._credits_loading = False
+        self._credits_mode = None
+        self._credits_last_fonts = None
+        self._credits_input_valid = True
+
+        self.credits_container = ttk.LabelFrame(parent)
+        self._reg(self.credits_container, "credits.title")
+        head = ttk.Frame(self.credits_container)
+        head.pack(fill=tk.X, padx=8, pady=(5, 4))
+        self.credits_main_font_label = self._reg(ttk.Label(head), "credits.main_font")
+        self.credits_main_font_label.pack(side=tk.LEFT)
+        self.credits_main_font_var = tk.StringVar()
+        self.credits_main_font_combo = ttk.Combobox(
+            head, textvariable=self.credits_main_font_var,
+            values=(self.tr("credits.font.flow"), self.tr("credits.font.micro4")),
+            state="disabled", width=14, justify=tk.LEFT,
+        )
+        self.credits_main_font_combo.pack(side=tk.LEFT, padx=(5, 18))
+        self.credits_main_font_combo.bind("<<ComboboxSelected>>", self._credits_font_changed)
+        self.credits_footer_font_label = self._reg(ttk.Label(head), "credits.footer_font")
+        self.credits_footer_font_label.pack(side=tk.LEFT)
+        self.credits_footer_font_var = tk.StringVar()
+        self.credits_footer_font_combo = ttk.Combobox(
+            head, textvariable=self.credits_footer_font_var,
+            values=(self.tr("credits.font.flow"), self.tr("credits.font.micro4")),
+            state="disabled", width=14, justify=tk.LEFT,
+        )
+        self.credits_footer_font_combo.pack(side=tk.LEFT, padx=(5, 12))
+        self.credits_footer_font_combo.bind("<<ComboboxSelected>>", self._credits_font_changed)
+        self.credits_pool_label = ttk.Label(head, anchor=tk.E, font=("Segoe UI", 8, "bold"))
+        self.credits_pool_label.pack(side=tk.RIGHT, fill=tk.X, expand=True)
+
+        surface = tk.Frame(self.credits_container, bg="#000000", bd=1, relief=tk.SUNKEN, padx=8, pady=8)
+        surface.pack(fill=tk.X, expand=False, padx=8, pady=(0, 8), anchor="n")
+        surface.grid_columnconfigure(0, weight=0)
+        surface.grid_columnconfigure(1, weight=1)
+        self._credits_surface = surface
+
+        def make_entry(parent_frame, var, width, group, index):
+            entry = tk.Entry(
+                parent_frame, textvariable=var, width=width,
+                font=("Consolas", 9), bg="#FFFFFF", fg="#111111",
+                insertbackground="#111111", relief=tk.FLAT, bd=1,
+                highlightthickness=0,
+            )
+            entry.bind("<KeyRelease>", self._credits_text_changed)
+            entry.bind("<FocusOut>", self._credits_text_changed)
+            entry.bind("<<Paste>>", self._credits_text_changed)
+            entry.bind("<<Cut>>", self._credits_text_changed)
+            entry.grid(row=index, column=0 if group in ("top_labels", "labels") else 1,
+                       sticky="ew", padx=(2, 2), pady=2)
+            self._credits_entry_widgets.append(entry)
+            return entry
+
+        # Top block: three left labels and two right-hand names.
+        for group_name, width in (("top_labels", 22), ("top_names", 35)):
+            count = int(self._credits_config_for_build()["groups"][group_name]["count"])
+            for index in range(count):
+                var = tk.StringVar()
+                self._credits_vars[group_name].append(var)
+                make_entry(surface, var, width, group_name, index)
+
+        separator_top = tk.Frame(surface, bg="#777777", height=2)
+        separator_top.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(9, 7))
+
+        # Bottom block: six labels and seven names, with independent row counts.
+        for group_name, width in (("labels", 22), ("names", 48)):
+            count = int(self._credits_config_for_build()["groups"][group_name]["count"])
+            for index in range(count):
+                var = tk.StringVar()
+                self._credits_vars[group_name].append(var)
+                entry = tk.Entry(
+                    surface, textvariable=var, width=width,
+                    font=("Consolas", 9), bg="#FFFFFF", fg="#111111",
+                    insertbackground="#111111", relief=tk.FLAT, bd=1,
+                    highlightthickness=0,
+                )
+                entry.bind("<KeyRelease>", self._credits_text_changed)
+                entry.bind("<FocusOut>", self._credits_text_changed)
+                entry.bind("<<Paste>>", self._credits_text_changed)
+                entry.bind("<<Cut>>", self._credits_text_changed)
+                entry.grid(row=4 + index, column=0 if group_name == "labels" else 1,
+                           sticky="ew", padx=2, pady=2)
+                self._credits_entry_widgets.append(entry)
+
+        separator_footer = tk.Frame(surface, bg="#777777", height=2)
+        separator_footer.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(9, 7))
+        self.credits_footer_var = tk.StringVar()
+        self.credits_footer_entry = tk.Entry(
+            surface, textvariable=self.credits_footer_var, width=84,
+            font=("Consolas", 9), bg="#FFFFFF", fg="#111111",
+            insertbackground="#111111", relief=tk.FLAT, bd=1,
+            highlightthickness=0,
+        )
+        self.credits_footer_entry.bind("<KeyRelease>", self._credits_text_changed)
+        self.credits_footer_entry.bind("<FocusOut>", self._credits_text_changed)
+        self.credits_footer_entry.bind("<<Paste>>", self._credits_text_changed)
+        self.credits_footer_entry.bind("<<Cut>>", self._credits_text_changed)
+        self.credits_footer_entry.grid(row=12, column=0, columnspan=2, sticky="ew", padx=2, pady=2)
+        self._credits_entry_widgets.append(self.credits_footer_entry)
+        self.credits_container.pack_forget()
+
+    def _credits_config_for_build(self):
+        # The widgets are constructed before an EXE is selected; counts are
+        # fixed by this editor's supported BMP Professional layout.
+        return {
+            "groups": {
+                "top_labels": {"count": 3}, "top_names": {"count": 2},
+                "labels": {"count": 7}, "names": {"count": 7},
+            }
+        }
+
+
+class ExeSettingsMixin(_CreditsMixin, _YearMixin, _RegionMixin, _PointsMixin, _SustMixin, _20TeamsMixin, _GoalFramesMixin, _WdlMixin, _MatchFlagMixin):
     pass
 
 
