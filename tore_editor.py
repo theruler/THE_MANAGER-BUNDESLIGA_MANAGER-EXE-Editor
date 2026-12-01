@@ -1034,6 +1034,13 @@ def write_anzahl(p, vals):
     with open(p, "wb") as fh:
         fh.write(("MAXSZENE:%d|%d|%d" % tuple(vals)).encode() + b"\0")
 
+def _meipass_pic_dir():
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        d = find_subdir(base, "pic")
+        if d and find_file(d, "27"):
+            return d
+    return None
 
 def locate_pic(p=None):
     if p:
@@ -1044,6 +1051,7 @@ def locate_pic(p=None):
         cand = [here, os.path.dirname(here)]
     else:
         cand = []
+    cand.append(_meipass_pic_dir())
     cand.append(find_subdir(APP_DIR, "pic"))
     cand.append(APP_DIR)
     for d in filter(None, cand):
