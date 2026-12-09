@@ -17,6 +17,7 @@ EUROPE SECTION (0x8B98, 136 teams x 23 bytes)
 
 import os
 import csv
+import copy
 import json
 import random
 import tkinter as tk
@@ -43,7 +44,7 @@ def set_league1_size(n: int):
     n = 20 if n == 20 else 18
     LEAGUE_BOUNDS[:] = [(0, n, n), (n, 20, 20), (n + 20, 20, 20), (n + 40, 24 - n, 24 - n)]
 
-CTF_BASE = (70, 34, 20)          # league 1, league 2, leagues 3+4
+CTF_BASE = (70, 34, 20) 
 
 
 def _tdiv(a: int, b: int) -> int:
@@ -210,28 +211,121 @@ def load_vga_image(vga_path: str, palette_path: str = None, game_mode: str = "EM
         print(f"Errore durante il caricamento del file VGA {vga_path}: {e}")
         return None
 
-def _dec(raw: bytes) -> str:
-    end = raw.find(b"\x00")
-    b_str = raw[:end if end != -1 else len(raw)]
-    try:
-        return b_str.decode("cp437")
-    except Exception:
-        return b_str.decode("latin-1", errors="replace")
+_TEXT_FONT = "MICRO4.FON"
+_LEGACY_REPLACE = {
+    "À": "A", "È": "E", "É": "E", "Ì": "I", "Ò": "O", "Ù": "U",
+    "Ä": "AE", "Ö": "OE", "Ü": "UE", "Ñ": "N",
+}
 
-def _enc(name: str, length: int) -> bytes:
-    normalized = (
-        name
-        .replace("À", "A").replace("È", "E").replace("É", "E")
-        .replace("Ì", "I").replace("Ò", "O").replace("Ù", "U")
-        .replace("Ä", "AE").replace("Ö", "OE").replace("Ü", "UE")
-        .replace("Ñ", "N")
-    )
-    try:
-        encoded = normalized.encode("cp437", errors="replace")
-    except Exception:
-        encoded = normalized.encode("latin-1", errors="replace")
-    
-    return (encoded[:length - 1]).ljust(length, b"\x00")
+class _CharCodec:
+    def __init__(self):
+        self.games: dict = {}
+        self.game: str = ""
+        self._dec_maps: dict = {} 
+        self._enc_maps: dict = {}
+        self.path: str = ""
+
+    @staticmethod
+    def _search_paths() -> list:
+        paths = []
+        try:
+            base = os.path.dirname(os.path.abspath(__file__))
+            paths.append(os.path.join(base, "data", "char-mapping.json"))
+        except Exception:
+            pass
+        paths += [os.path.join("data", "char-mapping.json"), "char-mapping.json"]
+        return paths
+
+    def load(self) -> bool:
+        for p in self._search_paths():
+            if not os.path.isfile(p):
+                continue
+            try:
+                with open(p, encoding="utf-8-sig") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, dict):
+                    self.games = raw
+                    self.path = p
+                    return True
+            except Exception as exc:
+                print(f"char-mapping.json load error ({p}): {exc}")
+        self.games = {}
+        return False
+
+    def game_names(self) -> list:
+        return list(self.games.keys())
+
+    def set_game(self, name: str):
+        self.game = name if name in self.games else ""
+        self._dec_maps, self._enc_maps = {}, {}
+        if not self.game:
+            return
+        g = self.games[self.game]
+        for font, cmap in (g.get("charmaps") or {}).items():
+            d = {}
+            for hx, ch in cmap.items():
+                try:
+                    d[int(hx, 16)] = ch
+                except (ValueError, TypeError):
+                    continue
+            self._dec_maps[font] = d
+            self._enc_maps[font] = {ch: b for b, ch in d.items()}
+
+    def font_for_league_index(self, ti: int) -> str:
+        return _TEXT_FONT
+
+    def font_for_europe(self) -> str:
+        return _TEXT_FONT
+
+    def decode(self, raw: bytes, font: str = "") -> str:
+        end = raw.find(b"\x00")
+        b = raw[:end if end != -1 else len(raw)]
+        dmap = self._dec_maps.get(font) or {}
+        out = []
+        for x in b:
+            if x in dmap:
+                out.append(dmap[x])
+            else:
+                try:
+                    out.append(bytes([x]).decode("cp437"))
+                except Exception:
+                    out.append(bytes([x]).decode("latin-1", errors="replace"))
+        return "".join(out)
+
+    def encode(self, name: str, length: int, font: str = "") -> bytes:
+        emap = self._enc_maps.get(font) or {}
+        out = bytearray()
+        for ch in name:
+            if ch in emap:
+                out.append(emap[ch])
+                continue
+            piece = _LEGACY_REPLACE.get(ch, ch)
+            try:
+                out += piece.encode("cp437", errors="replace")
+            except Exception:
+                out += piece.encode("latin-1", errors="replace")
+        return bytes(out[:length - 1]).ljust(length, b"\x00")
+
+DEFAULT_CHAR_GAME = "BUNDESLIGA MANAGER PROFESSIONAL"
+
+_codec = _CharCodec()
+_codec.load()
+_codec.set_game(DEFAULT_CHAR_GAME)
+
+def get_char_games() -> list:
+    return _codec.game_names()
+
+def set_char_game(name: str):
+    _codec.set_game(name)
+
+def get_char_game() -> str:
+    return _codec.game
+
+def _dec(raw: bytes, font: str = "") -> str:
+    return _codec.decode(raw, font)
+
+def _enc(name: str, length: int, font: str = "") -> bytes:
+    return _codec.encode(name, length, font)
 
 def parse_mana(data: bytes) -> dict:
     need = EUROPE_START + N_EUROPE * EUROPE_RECORD
@@ -246,12 +340,13 @@ def parse_mana(data: bytes) -> dict:
     teams = []
     for i in range(N_LEAGUE):
         base = LEAGUE_START + i * TEAM_RECORD
-        players = [_dec(data[base+23+p*26: base+23+(p+1)*26]) for p in range(20)]
-        teams.append({"name": _dec(data[base: base+23]), "players": players, "logo": logo[i], "ctf": list(ctfl[i]), "pts": list(pts[i]), "gls": list(gls[i]), "rank": rnk[i]})
+        fnt = _codec.font_for_league_index(i)
+        players = [_dec(data[base+23+p*26: base+23+(p+1)*26], fnt) for p in range(20)]
+        teams.append({"name": _dec(data[base: base+23], fnt), "players": players, "logo": logo[i], "ctf": list(ctfl[i]), "pts": list(pts[i]), "gls": list(gls[i]), "rank": rnk[i]})
     europe = []
     for i in range(N_EUROPE):
         base = EUROPE_START + i * EUROPE_RECORD
-        europe.append({"name": _dec(data[base: base+23]), "ctf": list(ctfe[i])})
+        europe.append({"name": _dec(data[base: base+23], _codec.font_for_europe()), "ctf": list(ctfe[i])})
     return {"teams": teams, "europe": europe}
 
 def serialize_mana(original: bytes, parsed: dict) -> bytes:
@@ -267,13 +362,14 @@ def serialize_mana(original: bytes, parsed: dict) -> bytes:
         data[HDR_GLS_OFF+i*2+1] = t["gls"][1] & 0xFF
         data[HDR_RNK_OFF+i] = t["rank"] & 0xFF
         base = LEAGUE_START + i * TEAM_RECORD
-        data[base: base+23] = _enc(t["name"], 23)
+        fnt = _codec.font_for_league_index(i)
+        data[base: base+23] = _enc(t["name"], 23, fnt)
         for p, pn in enumerate(t["players"]):
             off = base + 23 + p * 26
-            data[off: off+26] = _enc(pn, 26)
+            data[off: off+26] = _enc(pn, 26, fnt)
     for i, e in enumerate(parsed["europe"]):
         base = EUROPE_START + i * EUROPE_RECORD
-        data[base: base+23] = _enc(e["name"], 23)
+        data[base: base+23] = _enc(e["name"], 23, _codec.font_for_europe())
         data[HDR_CTF_E_OFF+i*3] = e["ctf"][0] & 0xFF
         data[HDR_CTF_E_OFF+i*3+1] = e["ctf"][1] & 0xFF
         data[HDR_CTF_E_OFF+i*3+2] = e["ctf"][2] & 0xFF
@@ -356,11 +452,17 @@ class _FixedEntry(tk.Entry):
         self._updating = False
 
 class _LeagueTab(ttk.Frame):
-    def __init__(self, parent, parsed: dict, filepath: str = "", on_dirty=None):
+    def __init__(self, parent, parsed: dict, filepath: str = "", on_dirty=None,
+                 on_undo=None, on_redo=None, history_state=None):
         super().__init__(parent)
         self._parsed = parsed
         self._filepath = filepath
         self._on_dirty = on_dirty
+        self._on_undo = on_undo
+        self._on_redo = on_redo
+        self._history_state = history_state
+        self._undo_btn = None
+        self._redo_btn = None
         self._building = True
         self._team_btns: dict[int, tk.Button] = {}
         self._sel: set[int] = set()
@@ -371,6 +473,8 @@ class _LeagueTab(ttk.Frame):
         self._drag_src: int | None = None
         self._drag_moved = False
         self._drag_target: int | None = None
+        self._drag_mode = "swap"
+        self._drop_line = None
         self._drag_overlay = None
         self._drag_canvas = None
         self._drag_rect = None
@@ -457,7 +561,31 @@ class _LeagueTab(ttk.Frame):
         ie_f.columnconfigure(1, weight=1, uniform="ie")
         for col, (label, action) in enumerate((("IMPORT", "import"), ("EXPORT", "export"))):
             tk.Button(ie_f, text=label, bg="#2980b9", fg="white", activebackground="#3498db", activeforeground="white", font=("Segoe UI", 8, "bold"), relief="flat", padx=6, pady=4, cursor="hand2", command=lambda a=action: self._open_import_export(a)).grid(row=0, column=col, sticky="ew", padx=(0, 2) if col == 0 else (2, 0))
+
+        history_f = tk.Frame(tools_f, bg=BG)
+        history_f.pack(fill="x", pady=(2, 0))
+        history_f.columnconfigure(0, weight=1, uniform="history")
+        history_f.columnconfigure(1, weight=1, uniform="history")
+        self._undo_btn = tk.Button(
+            history_f, text="UNDO", bg="#40b0fc", fg="white",
+            activebackground="#3498db", activeforeground="white",
+            font=("Segoe UI", 8, "bold"), relief="flat", padx=6, pady=4,
+            cursor="hand2", command=self._on_undo if self._on_undo else lambda: None)
+        self._undo_btn.grid(row=0, column=0, sticky="ew", padx=(0, 2))
+        self._redo_btn = tk.Button(
+            history_f, text="REDO", bg="#40b0fc", fg="white",
+            activebackground="#3498db", activeforeground="white",
+            font=("Segoe UI", 8, "bold"), relief="flat", padx=6, pady=4,
+            cursor="hand2", command=self._on_redo if self._on_redo else lambda: None)
+        self._redo_btn.grid(row=0, column=1, sticky="ew", padx=(2, 0))
+        self.refresh_history_buttons(*(self._history_state() if self._history_state else (False, False)))
         self._grid_frame.after(50, self._place_tools_frame)
+
+    def refresh_history_buttons(self, can_undo: bool, can_redo: bool):
+        if self._undo_btn is not None and self._undo_btn.winfo_exists():
+            self._undo_btn.config(state=tk.NORMAL if can_undo else tk.DISABLED)
+        if self._redo_btn is not None and self._redo_btn.winfo_exists():
+            self._redo_btn.config(state=tk.NORMAL if can_redo else tk.DISABLED)
 
     def _place_tools_frame(self):
         if not hasattr(self, '_tools_frame') or not self._tools_frame.winfo_exists():
@@ -884,6 +1012,8 @@ class _LeagueTab(ttk.Frame):
         self._auto_ctf()
         if self._cur_team is not None:
             self._refresh_ctf_status(self._cur_team)
+        if self._on_dirty:
+            self._on_dirty()
 
     def _ctf_edited(self, ti: int):
         if self._building:
@@ -983,7 +1113,7 @@ class _LeagueTab(ttk.Frame):
         for li, (first, count, rank_max) in enumerate(LEAGUE_BOUNDS):
             if not any(id(t) in self._sel for t in teams[first:first + count]):
                 continue
-            n_sim = count if li == 0 else 20      # league 1: real size (18/20); others: 20-team scale
+            n_sim = count if li == 0 else 20
             games        = 2 * (n_sim - 1)
             pts_max_team = games * pts_rule
             top_pts = round(pts_max_team * random.uniform(0.68, 0.78))
@@ -1185,6 +1315,39 @@ class _LeagueTab(ttk.Frame):
         self._build_drag_overlay()
         self._position_drag_overlay()
 
+    def _drag_zone(self, target: int, event) -> str:
+        btn = self._team_btns.get(target)
+        if not btn:
+            return "swap"
+        h = max(1, btn.winfo_height())
+        rel = (event.y_root - btn.winfo_rooty()) / h
+        if rel < 0.25:
+            return "before"
+        if rel > 0.75:
+            return "after"
+        return "swap"
+
+    def _clear_drop_line(self):
+        if self._drop_line is not None:
+            try:
+                self._drop_line.destroy()
+            except Exception:
+                pass
+            self._drop_line = None
+
+    def _show_drop_line(self, target: int, mode: str):
+        self._clear_drop_line()
+        btn = self._team_btns.get(target)
+        if not btn:
+            return
+        line = tk.Frame(btn.master, bg="#e74c3c", height=3)
+        if mode == "before":
+            line.place(x=0, y=0, relwidth=1)
+        else:
+            line.place(x=0, rely=1.0, anchor="sw", relwidth=1)
+        line.lift()
+        self._drop_line = line
+
     def _btn_motion(self, ti: int, event):
         if self._drag_src != ti:
             return
@@ -1198,17 +1361,23 @@ class _LeagueTab(ttk.Frame):
         target = self._drag_target_at(event)
         if target == ti:
             target = None
+        mode = self._drag_zone(target, event) if target is not None else "swap"
 
-        if target != self._drag_target:
+        if target != self._drag_target or mode != self._drag_mode:
             if self._drag_target is not None:
                 self._restore_team_button(self._drag_target)
+            self._clear_drop_line()
 
             self._drag_target = target
+            self._drag_mode = mode
             if target is not None:
-                target_btn = self._team_btns.get(target)
-                if target_btn:
-                    target_btn.config(relief="groove", bg="#d9e8f5", fg="#1a3a6b")
-                    self._sync_chk_bg(target)
+                if mode == "swap":
+                    target_btn = self._team_btns.get(target)
+                    if target_btn:
+                        target_btn.config(relief="groove", bg="#d9e8f5", fg="#1a3a6b")
+                        self._sync_chk_bg(target)
+                else:
+                    self._show_drop_line(target, mode)
 
         self._show_drag_ghost(ti, event)
 
@@ -1218,10 +1387,13 @@ class _LeagueTab(ttk.Frame):
 
         src = self._drag_src
         target = self._drag_target if self._drag_moved else None
+        mode = self._drag_mode
 
         self._drag_src = None
         self._drag_target = None
+        self._drag_mode = "swap"
         self._hide_drag_ghost()
+        self._clear_drop_line()
 
         self._restore_team_button(src)
         if target is not None and target != src:
@@ -1233,7 +1405,11 @@ class _LeagueTab(ttk.Frame):
             return
 
         if target is not None and target != src:
-            self._swap_teams(src, target)
+            if mode == "swap":
+                self._swap_teams(src, target)
+            else:
+                gap = target if mode == "before" else target + 1
+                self._move_team(src, gap)
         self._drag_moved = False
 
     def _league_of(self, ti: int) -> int:
@@ -1257,6 +1433,30 @@ class _LeagueTab(ttk.Frame):
             self._cur_team = a
         self._auto_ctf()
         if self._cur_team in (a, b):
+            self._show_team(self._cur_team)
+        if self._on_dirty:
+            self._on_dirty()
+
+    def _move_team(self, src: int, gap: int):
+        dst = gap - 1 if gap > src else gap
+        if dst == src:
+            return
+        for child in self._detail_outer.winfo_children():
+            child.destroy()
+        self._widgets.clear()
+        self._logo_cvs.clear()
+        t = self._parsed["teams"]
+        t.insert(dst, t.pop(src))
+        lo, hi = min(src, dst), max(src, dst)
+        for i in range(lo, hi + 1):
+            self._refresh_btn_label(i)
+        cur = self._cur_team
+        if cur == src:
+            self._cur_team = dst
+        elif cur is not None and lo <= cur <= hi:
+            self._cur_team = cur + (1 if dst < src else -1)
+        self._auto_ctf()
+        if self._cur_team is not None and lo <= self._cur_team <= hi:
             self._show_team(self._cur_team)
         if self._on_dirty:
             self._on_dirty()
@@ -1545,7 +1745,9 @@ class _UefaTab(ttk.Frame):
                 name_var.set(clubs[i][:20].upper())
         self._building = False
         for idx in range(N_EUROPE):
-            self._wb(idx)
+            self._wb(idx, notify=False)
+        if self._on_dirty:
+            self._on_dirty()
     def _refresh_mean(self):
         mean = uefa_mean(self._parsed["europe"])
         ok = uefa_mean_ok(self._parsed["europe"])
@@ -1580,9 +1782,11 @@ class _UefaTab(ttk.Frame):
                 fe.set_int(x)
         self._building = False
         for idx in range(N_EUROPE):
-            self._wb(idx)
+            self._wb(idx, notify=False)
         self._refresh_mean()
-    def _wb(self, idx: int):
+        if self._on_dirty:
+            self._on_dirty()
+    def _wb(self, idx: int, notify: bool = True):
         if self._building:
             return
         name_var, ctf_fes = self._entries[idx]
@@ -1591,7 +1795,7 @@ class _UefaTab(ttk.Frame):
         e["ctf"] = [fe.get_int() for fe in ctf_fes]
         if hasattr(self, "_mean_lbl"):
             self._refresh_mean()
-        if self._on_dirty:
+        if notify and self._on_dirty:
             self._on_dirty()
 
     def _build(self):
@@ -1683,10 +1887,47 @@ def _apply_ttk_style(widget):
     s.configure("TCombobox", fieldbackground="white")
 
 
-def _rebuild_notebook_tabs(nb, parsed: dict, filepath: str, on_dirty, league_tab_ref: list, uefa_tab_ref: list):
+
+def _make_game_selector(parent, on_change):
+    f = ttk.Frame(parent)
+    ttk.Label(f, text="Charset:", foreground=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
+    names = ["(cp437)"] + get_char_games()
+    var = tk.StringVar(value=get_char_game() or "(cp437)")
+    cmb = ttk.Combobox(f, textvariable=var, values=names, width=32, state="readonly", font=("Segoe UI", 9))
+    cmb.pack(side="left")
+    cmb.bind("<<ComboboxSelected>>", lambda e: on_change(var.get()))
+    return f, var
+
+def _reparse_with_game(owner, name: str):
+    real = "" if name == "(cp437)" else name
+    if real == get_char_game():
+        return True
+    if owner._original:
+        if owner._dirty and not messagebox.askyesno("Unsaved changes", "Changing charset re-reads the file and discards unsaved edits.\nContinue?", parent=owner):
+            return False
+    prev = get_char_game()
+    set_char_game(real)
+    if owner._original:
+        try:
+            owner._parsed = parse_mana(owner._original)
+        except Exception as exc:
+            set_char_game(prev)
+            messagebox.showerror("Charset error", str(exc), parent=owner)
+            return False
+        owner._dirty = False
+        owner._dirty_lbl.config(text="")
+        owner._rebuild_tabs()
+        owner._reset_history()
+    return True
+
+def _rebuild_notebook_tabs(nb, parsed: dict, filepath: str, on_dirty,
+                           league_tab_ref: list, uefa_tab_ref: list,
+                           on_undo=None, on_redo=None, history_state=None):
     for tab in nb.tabs():
         nb.forget(tab)
-    league_tab = _LeagueTab(nb, parsed, filepath=filepath, on_dirty=on_dirty)
+    league_tab = _LeagueTab(
+        nb, parsed, filepath=filepath, on_dirty=on_dirty,
+        on_undo=on_undo, on_redo=on_redo, history_state=history_state)
     nb.add(league_tab, text="  LEAGUE  ")
     uefa_tab = _UefaTab(nb, parsed, on_dirty=on_dirty)
     nb.add(uefa_tab, text="  UEFA  ")
@@ -1694,10 +1935,85 @@ def _rebuild_notebook_tabs(nb, parsed: dict, filepath: str, on_dirty, league_tab
     uefa_tab_ref[0] = uefa_tab
 
 
-class ManaEditorWindow(tk.Toplevel):
-    def __init__(self, parent=None, filepath: str = ""):
+class _UndoRedoMixin:
+    """Snapshot-based undo/redo shared by the standalone and embedded editors."""
+
+    _HISTORY_LIMIT = 100
+
+    def _init_history(self):
+        self._undo_history = []
+        self._redo_history = []
+        self._saved_state = None
+
+    def _reset_history(self):
+        state = copy.deepcopy(self._parsed) if self._parsed else None
+        self._undo_history = [state] if state is not None else []
+        self._redo_history = []
+        self._saved_state = copy.deepcopy(state) if state is not None else None
+        self._dirty = False
+        if hasattr(self, "_dirty_lbl"):
+            self._dirty_lbl.config(text="")
+        self._update_history_buttons()
+
+    def _history_state(self):
+        return len(self._undo_history) > 1, bool(self._redo_history)
+
+    def _update_history_buttons(self):
+        tab = getattr(self, "_league_tab", None)
+        if tab is not None and tab.winfo_exists():
+            tab.refresh_history_buttons(*self._history_state())
+
+    def _update_dirty_label(self):
+        self._dirty = self._saved_state is None or self._parsed != self._saved_state
+        if hasattr(self, "_dirty_lbl"):
+            self._dirty_lbl.config(text="⚠ Unsaved changes" if self._dirty else "")
+
+    def _mark_dirty(self):
+        if not self._parsed:
+            return
+        state = copy.deepcopy(self._parsed)
+        if not self._undo_history:
+            self._undo_history = [copy.deepcopy(self._saved_state or state)]
+        if state != self._undo_history[-1]:
+            self._undo_history.append(state)
+            if len(self._undo_history) > self._HISTORY_LIMIT:
+                del self._undo_history[0]
+            self._redo_history.clear()
+        self._update_dirty_label()
+        self._update_history_buttons()
+
+    def _mark_saved(self):
+        self._saved_state = copy.deepcopy(self._parsed) if self._parsed else None
+        self._dirty = False
+        if hasattr(self, "_dirty_lbl"):
+            self._dirty_lbl.config(text="")
+
+    def _undo(self):
+        if len(self._undo_history) <= 1:
+            return
+        self._redo_history.append(self._undo_history.pop())
+        self._parsed = copy.deepcopy(self._undo_history[-1])
+        self._rebuild_tabs()
+        self._update_dirty_label()
+        self._update_history_buttons()
+
+    def _redo(self):
+        if not self._redo_history:
+            return
+        state = self._redo_history.pop()
+        self._undo_history.append(copy.deepcopy(state))
+        self._parsed = copy.deepcopy(state)
+        self._rebuild_tabs()
+        self._update_dirty_label()
+        self._update_history_buttons()
+
+
+class ManaEditorWindow(_UndoRedoMixin, tk.Toplevel):
+    def __init__(self, parent=None, filepath: str = "", game: str = ""):
         super().__init__(parent)
-        self.title("MANA.DAT Editor v1.5.0 - By TheRuler76")
+        if game:
+            set_char_game(game)
+        self.title("MANA.DAT Editor v1.5.1 - By TheRuler76")
         self.geometry("1230x690")
         self.minsize(1000, 600)
         self.configure(bg=BG)
@@ -1705,6 +2021,7 @@ class ManaEditorWindow(tk.Toplevel):
         self._original: bytes = b""
         self._parsed: dict = {}
         self._dirty = False
+        self._init_history()
         self._league_tab: _LeagueTab | None = None
         self._uefa_tab: _UefaTab | None = None
         _apply_ttk_style(self)
@@ -1717,6 +2034,9 @@ class ManaEditorWindow(tk.Toplevel):
         top.pack(fill="x")
         ttk.Button(top, text="Open…", command=self.cmd_open).pack(side="left", padx=(0, 4))
         ttk.Button(top, text="Save as…", command=self.cmd_save_as).pack(side="left")
+        if get_char_games():
+            gf, self._game_var = _make_game_selector(top, self.set_game)
+            gf.pack(side="left", padx=(16, 0))
         self._file_lbl = ttk.Label(top, text="No file", foreground=MUTED, font=("Segoe UI", 9, "italic"))
         self._file_lbl.pack(side="left", padx=(16, 0))
         self._dirty_lbl = ttk.Label(top, text="", foreground=RED, font=("Segoe UI", 9, "bold"))
@@ -1727,12 +2047,19 @@ class ManaEditorWindow(tk.Toplevel):
 
     def _rebuild_tabs(self):
         lt, ut = [None], [None]
-        _rebuild_notebook_tabs(self._nb, self._parsed, self._filepath, self._mark_dirty, lt, ut)
+        _rebuild_notebook_tabs(
+            self._nb, self._parsed, self._filepath, self._mark_dirty, lt, ut,
+            on_undo=self._undo, on_redo=self._redo, history_state=self._history_state)
         self._league_tab, self._uefa_tab = lt[0], ut[0]
+        self._update_history_buttons()
 
-    def _mark_dirty(self):
-        self._dirty = True
-        self._dirty_lbl.config(text="⚠ Unsaved changes")
+    def set_game(self, name: str):
+        if not _reparse_with_game(self, name):
+            if hasattr(self, "_game_var"):
+                self._game_var.set(get_char_game() or "(cp437)")
+            return
+        if hasattr(self, "_game_var"):
+            self._game_var.set(get_char_game() or "(cp437)")
 
     def _clear_dirty(self):
         self._dirty = False
@@ -1763,6 +2090,7 @@ class ManaEditorWindow(tk.Toplevel):
         self._parsed = parsed
         self._clear_dirty()
         self._rebuild_tabs()
+        self._reset_history()
         abspath = os.path.abspath(path)
         self._file_lbl.config(text=f"{abspath} ({len(raw):,} bytes)")
 
@@ -1792,7 +2120,7 @@ class ManaEditorWindow(tk.Toplevel):
                 fh.write(new_bytes)
             self._filepath = path
             self._original = new_bytes
-            self._clear_dirty()
+            self._mark_saved()
             abspath = os.path.abspath(path)
             self._file_lbl.config(text=f"{abspath} ({len(new_bytes):,} bytes)")
             messagebox.showinfo("MANA.DAT Saved",f"File saved successfully:\n{abspath}",parent=self,)
@@ -1800,13 +2128,16 @@ class ManaEditorWindow(tk.Toplevel):
             messagebox.showerror("Save error", str(exc), parent=self)
 
 
-class ManaEditorPanel(ttk.Frame):
-    def __init__(self, parent, **kw):
+class ManaEditorPanel(_UndoRedoMixin, ttk.Frame):
+    def __init__(self, parent, game: str = "", **kw):
         super().__init__(parent, **kw)
+        if game:
+            set_char_game(game)
         self._filepath: str = ""
         self._original: bytes = b""
         self._parsed: dict = {}
         self._dirty = False
+        self._init_history()
         self._league_tab: _LeagueTab | None = None
         self._uefa_tab: _UefaTab | None = None
         _apply_ttk_style(self)
@@ -1817,6 +2148,9 @@ class ManaEditorPanel(ttk.Frame):
         status_bar.pack(fill="x")
         self._save_as_btn = ttk.Button(status_bar, text="Save as…",command=self._cmd_save_as)
         self._save_as_btn.pack(side="left", padx=(0, 8))
+        if get_char_games():
+            gf, self._game_var = _make_game_selector(status_bar, self.set_game)
+            gf.pack(side="left", padx=(0, 12))
         self._file_lbl = ttk.Label(status_bar, text="No MANA.DAT loaded",foreground=MUTED, font=("Segoe UI", 9, "italic"))
         self._file_lbl.pack(side="left")
         self._dirty_lbl = ttk.Label(status_bar, text="",foreground=RED, font=("Segoe UI", 9, "bold"))
@@ -1841,6 +2175,7 @@ class ManaEditorPanel(ttk.Frame):
         self._parsed = parsed
         self._dirty = False
         self._rebuild_tabs()
+        self._reset_history()
         abspath = os.path.abspath(path)
         self._file_lbl.config(text=f"{abspath}  ({len(raw):,} bytes)")
         self._dirty_lbl.config(text="")
@@ -1848,6 +2183,12 @@ class ManaEditorPanel(ttk.Frame):
 
     def show_placeholder(self, message: str = ""):
         self._show_placeholder(message)
+
+    def set_game(self, name: str):
+        ok = _reparse_with_game(self, name)
+        if hasattr(self, "_game_var"):
+            self._game_var.set(get_char_game() or "(cp437)")
+        return ok
 
     def save_if_dirty(self) -> bool:
         if not self._dirty:
@@ -1893,15 +2234,15 @@ class ManaEditorPanel(ttk.Frame):
         self._original = b""
         self._parsed = {}
         self._dirty = False
+        self._init_history()
 
     def _rebuild_tabs(self):
         lt, ut = [None], [None]
-        _rebuild_notebook_tabs(self._nb, self._parsed, self._filepath, self._mark_dirty, lt, ut)
+        _rebuild_notebook_tabs(
+            self._nb, self._parsed, self._filepath, self._mark_dirty, lt, ut,
+            on_undo=self._undo, on_redo=self._redo, history_state=self._history_state)
         self._league_tab, self._uefa_tab = lt[0], ut[0]
-
-    def _mark_dirty(self):
-        self._dirty = True
-        self._dirty_lbl.config(text="⚠ Unsaved changes")
+        self._update_history_buttons()
 
     def _do_save(self, path: str) -> bool:
         try:
@@ -1910,8 +2251,7 @@ class ManaEditorPanel(ttk.Frame):
                 fh.write(new_bytes)
             self._filepath = path
             self._original = new_bytes
-            self._dirty = False
-            self._dirty_lbl.config(text="")
+            self._mark_saved()
             abspath = os.path.abspath(path)
             self._file_lbl.config(text=f"{abspath}  ({len(new_bytes):,} bytes)")
             messagebox.showinfo("MANA.DAT Saved",f"File saved successfully:\n{abspath}",parent=self,)
