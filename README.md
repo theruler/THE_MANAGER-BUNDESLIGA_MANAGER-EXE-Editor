@@ -128,9 +128,11 @@ Your new scene is only one click away!
 <img width="1248" height="769" alt="immagine" src="https://github.com/user-attachments/assets/68031d9d-a414-4e75-9803-3b4f63e1a7b0" />
 
 ## SAVEGAME Editor
-The program handles the encryption, editing of almost all parameters (5% is still unmapped) and features save capability.
+The program handles the encryption, editing of almost all parameters (3% is still unmapped) and features save capability.
+It is also aware if a savegame has been altered or not, and "punishes" the cheater manager with a 255 days suspended player impossible to get rid of.
 
-<img width="1175" height="806" alt="immagine" src="https://github.com/user-attachments/assets/04dd48fc-b011-4a9b-97cd-2324435d50d7" />
+<img width="1180" height="809" alt="immagine" src="https://github.com/user-attachments/assets/d8f01e8f-1628-49f0-b0c8-1920365d1ac6" />
+
 
 
 ## "IL MISTER"
