@@ -7,6 +7,7 @@ from geometry import (
     BALL_Y_MIN, FIELD_X0, MAX_Y, ORIG_FW, ORIG_SCROLL_MAX_X, ORIG_SCROLL_MAX_Y, ORIG_WIN_H, ORIG_WIN_W, w2s,
     Y_OFFSET,
 )
+from graphics_system import GOAL_Y0, GOAL_Y1
 from i18n import tr
 from sprite_data import ANIM_HZ, BALL_ROT
 
@@ -19,6 +20,15 @@ REPLAY_AFTER_GOAL_SECS = 1.0 # Without "include celebration" the replay ends at 
 TORE_SIG = b"BM-Ed1.3-WK\0" # TORE file signature; keep unchanged unless intentionally changing format compatibility.
 TORE_N_REC = 27 # TORE record layout constant; change only with matching encoder and decoder updates.
 TORE_FPS = int(round(ANIM_HZ)) # Replay frame rate = animation tick: each exported frame advances one phase, as in the original.
+TORE_SAVE_MISS = True # With every goal replay also save the "missed goal" twin (same number, extension .V; the goal one is .T).
+TORE_EV_GOAL, TORE_EV_MISSED = 0, 3 # Sound slots of the TORE header: 0 = snd.goal, 1 = snd.whistle, 2 = snd.disapproval, 3 = snd.missed (value = frame number).
+MISS_MARGIN = 5 # Rows between the goal opening and the ball when the shot is moved wide of the post.
+MISS_RAMP_SECS = 0.4 # The ball drifts towards the wide target over this long before reaching the goal line.
+MISS_FRICTION = 0.88 # Per-frame slow-down of the ball once it has gone past the goal line outside the posts.
+BALL_GRAVITY = 0.9 # Fall acceleration (px per frame squared at 20 fps) of the ball when it is settled onto the ground.
+BALL_BOUNCE = 0.5 # Share of the vertical speed kept at each bounce.
+BALL_REST_V = 1.0 # Below this vertical speed (px per frame) the ball stops bouncing and rests on the ground.
+BALL_FROZEN_FRAMES = 4 # A ball that does not move or change height for this many frames while in the air counts as stuck.
 TORE_CAM_DEAD = (4, 3) # Camera dead zone (x, y) in game pixels: the camera starts moving only when the target is farther than this.
 TORE_CAM_STEP = (6, 3) # Maximum camera move per frame (x, y) in game pixels; normally it moves 1 pixel at a time.
 TORE_CAM_GAIN = 0.5 # Share of the excess distance (beyond the dead zone) covered per frame; the move is never below 1 pixel.
@@ -102,7 +112,70 @@ def tore_pack(frames, events=None, author=""): # Encode replay frames and event 
     return bytes(out)
 
 
-def tore_build(snaps, author="", fps_src=60, fps=None): # Build TORE replay frames from captured snapshots.
+def tore_make_miss(norm, c, fps): # Turn the goal at frame c into a miss: the ball drifts wide of the nearer post and leaves outside the goal instead of staying in the net.
+    n = len(norm)
+    bx_c, by_c, _z = norm[c][1]
+    y_t = clamp((GOAL_Y0 - MISS_MARGIN) if by_c < (GOAL_Y0 + GOAL_Y1) / 2.0 else (GOAL_Y1 + MISS_MARGIN), 0, MAX_Y)
+    ramp = max(3, int(round(MISS_RAMP_SECS * fps)))
+    pos = []
+    for k in range(c + 1):
+        t = clamp((k - (c - ramp)) / float(ramp), 0.0, 1.0)
+        w = t * t * (3.0 - 2.0 * t) # Smoothstep: no sudden jump of the ball.
+        bx, by, _z = norm[k][1]
+        pos.append([bx, by + w * (y_t - by_c)])
+    out = 1.0 if bx_c >= ORIG_FW / 2.0 else -1.0 # Towards the goal line the ball was heading to.
+    px, py = pos[c]
+    vx, vy = (px - pos[c - 1][0], py - pos[c - 1][1]) if c > 0 else (0.0, 0.0)
+    vx = out * max(abs(vx) if vx * out > 0 else 0.0, 1.5)
+    for k in range(c + 1, n):
+        px, py = px + vx, py + vy
+        vx, vy = vx * MISS_FRICTION, vy * MISS_FRICTION
+        pos.append([clamp(px, 2, ORIG_FW - 2), clamp(py, 0, MAX_Y)])
+    for k, (recs, (_bx, _by, z)) in enumerate(norm):
+        bx, by = int(round(pos[k][0])), int(round(pos[k][1]))
+        recs[-4][0], recs[-4][1] = bx, by + 4 # Ball shadow.
+        recs[-3][0], recs[-3][1] = bx, int(round(by + 3 - z)) # Ball.
+        recs[-2][0] = recs[-1][0] = bx # Goal records follow the ball x, as in the editor.
+        norm[k] = (recs, (bx, by, z))
+    return norm
+
+
+def tore_settle_ball(norm, fps): # Ball frozen in the air (clipped at the replay edge, or held still above the ground): let it fall, bounce and stop.
+    n = len(norm)
+    g = BALL_GRAVITY * (20.0 / fps) ** 2
+
+    def at_edge(bx, by):
+        return bx <= 2 or bx >= ORIG_FW - 2 or by <= 0 or by >= MAX_Y
+
+    def frozen(i):
+        bx, by, z = norm[i][1]
+        pbx, pby, pz = norm[i - 1][1]
+        return z > 0.5 and math.hypot(bx - pbx, by - pby) < 0.5 and (abs(z - pz) < 0.3 or at_edge(bx, by))
+    i = 1
+    while i < n:
+        if not frozen(i):
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and frozen(j + 1):
+            j += 1
+        if j - i + 1 >= BALL_FROZEN_FRAMES and (j == n - 1 or at_edge(*norm[i][1][:2])): # Only runs that end the replay or sit on the clipped edge: a ball briefly held in the air mid-play is left alone.
+            z, vz = norm[i][1][2], min(0.0, norm[i][1][2] - norm[i - 1][1][2])
+            for k in range(i, j + 1):
+                vz -= g
+                z += vz
+                if z <= 0.0:
+                    z, vz = 0.0, -vz * BALL_BOUNCE
+                    if vz < BALL_REST_V:
+                        vz = 0.0
+                recs, (bx, by, _z) = norm[k]
+                recs[-3][1] = int(round(by + 3 - z)) # The ball sprite follows z; the shadow stays on the ground.
+                norm[k] = (recs, (bx, by, z))
+        i = j + 1
+    return norm
+
+
+def tore_build(snaps, author="", fps_src=60, fps=None, goal_i=None, miss=False): # Build TORE replay frames from captured snapshots; goal_i = index of the goal moment in snaps, miss = missed-goal variant.
     fps = max(5, int(fps or TORE_FPS))
     step = fps_src / float(fps)
     n = len(snaps)
@@ -118,6 +191,14 @@ def tore_build(snaps, author="", fps_src=60, fps=None): # Build TORE replay fram
     start = max(0, first - int(round(TORE_LEAD_SECS * fps)))
     start = max(start, len(idx) - TORE_MAX_FRAMES)
     norm = norm[start:]
+    events = [None] * 4
+    if goal_i is not None and norm:
+        gp = next((p for p, i in enumerate(idx) if i >= goal_i), len(idx) - 1)
+        c = max(0, min(len(norm) - 1, gp - start))
+        events[TORE_EV_MISSED if miss else TORE_EV_GOAL] = c # Sound tag on the frame where the ball reaches the goal line.
+        if miss:
+            norm = tore_make_miss(norm, c, fps)
+    norm = tore_settle_ball(norm, fps)
     frames, cam, spin = [], None, 0
     prev_ball = None
     for k, (recs, (bx, by, z)) in enumerate(norm):
@@ -137,7 +218,7 @@ def tore_build(snaps, author="", fps_src=60, fps=None): # Build TORE replay fram
                     mv = max(1, min(TORE_CAM_STEP[a], int(round((abs(d) - TORE_CAM_DEAD[a]) * TORE_CAM_GAIN)))) # Fewest pixels that keep up: 1 px per frame for a slow pan, more only when the ball runs away.
                     cam[a] += mv if d > 0 else -mv
         frames.append((cam[0], cam[1], [recs[j] for j in tore_order(recs)]))
-    return tore_pack(frames, None, author)
+    return tore_pack(frames, events, author)
 
 
 def tore_next_path(folder, ext="V"): # Choose the next available filename for a replay file.
@@ -153,9 +234,22 @@ def tore_next_path(folder, ext="V"): # Choose the next available filename for a 
     return os.path.join(folder, "%d.%s" % (n, ext))
 
 
+def tore_next_pair(folder): # Next free number shared by the goal (.T) and missed-goal (.V) files.
+    os.makedirs(folder, exist_ok=True)
+    used = set()
+    for fn in os.listdir(folder):
+        stem, e = os.path.splitext(fn)
+        if e[1:].upper() in ("T", "V") and stem.isdigit():
+            used.add(int(stem))
+    n = 1
+    while n in used:
+        n += 1
+    return os.path.join(folder, "%d.T" % n), os.path.join(folder, "%d.V" % n)
+
+
 class ReplayMixin: # TORE replay capture, serialization, playback, and saving.
 
-    def start_replay(self, end_tick=None, secs=None): # Start replay capture for the specified number of seconds.
+    def start_replay(self, end_tick=None, secs=None, goal_tick=None): # Start replay capture for the specified number of seconds.
         frames = list(self.rec)
         if end_tick is not None:
             frames = [f for f in frames if f[0] <= end_tick]
@@ -168,16 +262,31 @@ class ReplayMixin: # TORE replay capture, serialization, playback, and saving.
         self.replay = dict(frames=frames, i=0)
         self.cam[0], self.cam[1] = frames[0][2]
         if self.replay_auto:
-            self.save_tore([f[1] for f in frames])
+            self.save_tore(frames, goal_tick)
         return True
 
-    def save_tore(self, snaps): # Save captured snapshots as a TORE replay file.
+    def save_tore(self, frames, goal_tick=None): # Save the replay: goal -> N.T (+ N.V, the missed-goal twin cut 1 s after the goal); no goal -> N.V.
         try:
-            path = tore_next_path(self.tore_dir)
-            with open(path, "wb") as fh:
-                fh.write(tore_build(snaps, self.last_scorer, fps=getattr(self.args, "tore_fps", None)))
-            self.say(tr("msg.replay_saved", path=path), (150, 230, 160), 4)
-            return path
+            fps = getattr(self.args, "tore_fps", None)
+            snaps = [f[1] for f in frames]
+            goal_i = next((i for i, f in enumerate(frames) if f[0] >= goal_tick), None) if goal_tick is not None else None
+            if goal_i is None:
+                paths = [tore_next_path(self.tore_dir)]
+                datas = [tore_build(snaps, self.last_scorer, fps=fps)]
+            else:
+                p_t, p_v = tore_next_pair(self.tore_dir)
+                paths, datas = [p_t], [tore_build(snaps, self.last_scorer, fps=fps, goal_i=goal_i)]
+                if TORE_SAVE_MISS:
+                    cut = goal_tick + int(round(REPLAY_AFTER_GOAL_SECS * 60)) # The missed version never carries the celebration.
+                    miss = [f[1] for f in frames if f[0] <= cut]
+                    if len(miss) > goal_i:
+                        paths.append(p_v)
+                        datas.append(tore_build(miss, self.last_scorer, fps=fps, goal_i=goal_i, miss=True))
+            for path, data in zip(paths, datas):
+                with open(path, "wb") as fh:
+                    fh.write(data)
+            self.say(tr("msg.replay_saved", path=" + ".join(paths)), (150, 230, 160), 4)
+            return paths[0]
         except (OSError, ValueError) as ex:
             self.say(tr("msg.save_failed", reason=ex), (255, 150, 120), 4)
             return None

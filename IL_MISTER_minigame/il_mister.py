@@ -34,7 +34,7 @@ import sprite_data
 import stats_system
 import substitution_system
 
-VERSION = "1.6.4"
+VERSION = "1.6.5"
 
 class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, single_match_system.SingleMatchMixin, stats_system.StatsMixin, agonism_system.AgonismMixin,
              restart_system.RestartMixin, input_system.InputMixin, match_log_system.MatchLogMixin, replay_system.ReplayMixin,
@@ -624,7 +624,7 @@ class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, singl
                 if self.replay_cele and not g["own"] and g.get("tick_rel") is not None:
                     end_tick = max(end_tick, g["tick_rel"]) # Extend the end to the end of the celebration...
                     secs += (end_tick - g["tick0"]) / 60.0 - after # ...keeping the same pre-goal action; start_replay caps the total at 199 frames.
-                if self.start_replay(end_tick=end_tick, secs=secs):
+                if self.start_replay(end_tick=end_tick, secs=secs, goal_tick=g["tick0"]):
                     return
         if t > done_t + 0.2:
             if self.time_over():
