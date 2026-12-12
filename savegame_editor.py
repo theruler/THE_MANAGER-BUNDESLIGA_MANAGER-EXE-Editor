@@ -13,7 +13,7 @@ from PIL import Image, ImageTk
 
 import i18n
 
-APP_TITLE = "BMP / THE MANAGER Savegame Editor v1.0.17"
+APP_TITLE = "BMP / THE MANAGER Savegame Editor v1.0.19"
 ICON_FILE = "THE_MANAGER_String_Editor.ico"
 
 def _hex_palette(s: str, scale: int = 1) -> list[tuple[int, int, int]]:
@@ -163,6 +163,10 @@ SEASONS_COUNT_OFF = 34224
 EDITOR_TAG = b"MANED"
 # hidden marker copies, 8 bytes each, in always-zero padding
 MARK_OFFS = (2300, 31000, 33700, 34268)
+# Private editor marker. GU01 identifies the intentional two-checksum
+# failure used by the GURU MEDITATION option; it is not read by the game.
+EDITOR_NONCE = b"ME01"
+GURU_NONCE = b"GU01"
 # values assigned when creating or refreshing the special player
 CHEAT_AGE = 0
 CHEAT_CARDS = 99
@@ -268,9 +272,14 @@ class SaveFile:
     def __init__(self, path, data):
         self.path = path
         self.original = bytes(data)
-        self.buf, self.mend = self._decode(self.original)
+        self.buf, self.mend, chk1_ok, chk2_ok = self._decode(self.original)
+        self.guru_meditation_enabled = self._has_marker_nonce(GURU_NONCE)
         self.league_team_count = self._detect_league_team_count(self.buf)
         self.roundtrip_ok = self.encode() == self.original
+        # v1.0.18 wrote GU01 but kept both MAN checksums valid. Preserve that
+        # pending setting on upgrade; the next save will apply the real trigger.
+        if self.guru_meditation_enabled and chk1_ok and chk2_ok:
+            self.roundtrip_ok = True
         self.dirty = False
 
     @staticmethod
@@ -321,7 +330,10 @@ class SaveFile:
         count = first if league == 0 else 20
         return start, start + count
 
-    # decrypt and verify both checksums
+    # Decrypt the savegame and verify both rolling checksums.
+    # The GURU option is the only allowed exception: all four private GU01
+    # markers must be intact and BOTH checksum bytes must fail. Any other
+    # checksum mismatch remains a normal damaged-save error.
     @staticmethod
     def _decode(data):
         if len(data) < FIX + 1:
@@ -332,8 +344,7 @@ class SaveFile:
             p = bytearray(data)
             st = [data[34], data[34]]
             _crypt(data, p, 35, CHK1, st, False)
-            if st[1] != data[CHK1]:
-                raise SaveError("err.chk1")
+            chk1_ok = (st[1] == data[CHK1])
             _crypt(data, p, CHK1 + 1, FIX, st, False)
             pos = FIX
             for m in range(p[N_MANAGERS_OFF]):
@@ -342,13 +353,26 @@ class SaveFile:
                     n = p[pos + 4]
                     _crypt(data, p, pos + 5, pos + 5 + n, st, False)
                     pos += 5 + n
-            if st[1] != data[pos]:
-                raise SaveError("err.chk2")
+            chk2_ok = (st[1] == data[pos])
         except IndexError:
             raise SaveError("err.truncated")
-        return p, pos
 
-    # encrypt the buffer and refresh checksums
+        guru_marker_ok = True
+        for off in MARK_OFFS:
+            blk = bytes(p[off:off + 8])
+            if (len(blk) != 8 or blk[:4] != GURU_NONCE
+                    or struct.unpack("<I", blk[4:])[0] != _mark_crc(blk[:4], off)):
+                guru_marker_ok = False
+                break
+
+        if not (chk1_ok and chk2_ok):
+            if not (guru_marker_ok and not chk1_ok and not chk2_ok):
+                raise SaveError("err.chk1" if not chk1_ok else "err.chk2")
+
+        return p, pos, chk1_ok, chk2_ok
+
+    # Encrypt normally. When GURU is enabled, deliberately invalidate BOTH
+    # checksum bytes after encryption; the payload itself remains untouched.
     def encode(self):
         o = bytearray(self.buf)
         st = [self.buf[34], self.buf[34]]
@@ -356,6 +380,9 @@ class SaveFile:
         o[CHK1] = st[1]
         _crypt(self.buf, o, CHK1 + 1, self.mend, st, True)
         o[self.mend] = st[1]
+        if self.guru_meditation_enabled:
+            o[CHK1] ^= 0xFF
+            o[self.mend] ^= 0xFF
         return bytes(o)
 
 
@@ -387,6 +414,20 @@ class SaveFile:
             if len(blk) == 8 and struct.unpack("<I", blk[4:])[0] == _mark_crc(blk[:4], off):
                 n += 1
         return n
+
+    # Count valid copies of a specific private marker nonce.
+    def _marker_nonce_copies(self, nonce):
+        n = 0
+        for off in MARK_OFFS:
+            blk = bytes(self.buf[off:off + 8])
+            if (len(blk) == 8 and blk[:4] == nonce
+                    and struct.unpack("<I", blk[4:])[0] == _mark_crc(blk[:4], off)):
+                n += 1
+        return n
+
+    # Require all four copies for the special checksum-bypass mode.
+    def _has_marker_nonce(self, nonce):
+        return self._marker_nonce_copies(nonce) == len(MARK_OFFS)
 
     # squad slot offsets of one manager
     def _slot_offs(self, m=0):
@@ -464,7 +505,9 @@ class SaveFile:
 
     # hidden copies plus the visible cheater
     def mark(self, managers=None):
-        nonce = os.urandom(4)
+        # The marker lets this editor reopen its intentionally invalid save.
+        # The game trigger is the failure of both MAN checksum bytes, not GU01.
+        nonce = GURU_NONCE if self.guru_meditation_enabled else EDITOR_NONCE
         for off in MARK_OFFS:
             self.buf[off:off + 8] = nonce + struct.pack("<I", _mark_crc(nonce, off))
         for m in (managers if managers is not None else [0]):
@@ -1351,8 +1394,11 @@ class SavegamePanel(ttk.Frame):
         self.nb.pack(fill=tk.BOTH, expand=True)
         self.nb.select(0)
         self._invalidate()
-        self._set_status_key("status.loaded_ok" if sf.roundtrip_ok else "status.loaded_warn",
-                             MUTED if sf.roundtrip_ok else ERR, name=os.path.basename(sf.path))
+        if sf.guru_meditation_enabled:
+            self._set_status_key("status.loaded_guru", ERR, name=os.path.basename(sf.path))
+        else:
+            self._set_status_key("status.loaded_ok" if sf.roundtrip_ok else "status.loaded_warn",
+                                 MUTED if sf.roundtrip_ok else ERR, name=os.path.basename(sf.path))
         self._update_ui(keep_status=True)
 
         return True
@@ -1392,7 +1438,12 @@ class SavegamePanel(ttk.Frame):
             # mark every manager edited in this session
             sf.mark(sorted(getattr(sf, "touched", set()) | {self.mi}))
             data = sf.encode()
-            check, _ = SaveFile._decode(data)
+            check, _, chk1_ok, chk2_ok = SaveFile._decode(data)
+            if sf.guru_meditation_enabled:
+                if chk1_ok or chk2_ok:
+                    raise SaveError("err.verify")
+            elif not (chk1_ok and chk2_ok):
+                raise SaveError("err.verify")
             if (bytes(check[:CHK1]) != bytes(sf.buf[:CHK1])
                     or bytes(check[CHK1 + 1:sf.mend]) != bytes(sf.buf[CHK1 + 1:sf.mend])):
                 raise SaveError("err.verify")
@@ -1410,7 +1461,9 @@ class SavegamePanel(ttk.Frame):
         sf.path, sf.original, sf.dirty = os.path.abspath(path), data, False
         if os.path.normcase(os.path.dirname(sf.path)) == os.path.normcase(self.dir):
             self.refresh_list(select=os.path.basename(sf.path))
-        self._set_status_key("status.saved", OK, name=os.path.basename(path),
+        status_key = "status.saved_guru" if sf.guru_meditation_enabled else "status.saved"
+        self._set_status_key(status_key, ERR if sf.guru_meditation_enabled else OK,
+                             name=os.path.basename(path),
                              backup=T("status.backup") if made_backup else "")
         self._update_ui(keep_status=True)
         if self.on_change:
@@ -2566,6 +2619,18 @@ class SavegamePanel(ttk.Frame):
         speed.pack(fill="x", padx=10, pady=(5, 10))
         self._field(speed, 0, T("opt.speed_value"), ValueEntry(speed, self._num_range(34222, "u16", 0, 70), width=7))
         self._note(speed, T("opt.speed_note")).grid(row=1, column=0, columnspan=4, sticky="w", padx=4, pady=(4, 0))
+
+        guru = ttk.LabelFrame(body, text=T("opt.guru_frame"), padding=8)
+        guru.pack(fill="x", padx=10, pady=(0, 10))
+        guru_var = tk.BooleanVar(value=self.sf.guru_meditation_enabled)
+
+        def guru_toggled():
+            self.sf.guru_meditation_enabled = bool(guru_var.get())
+            self.sf.dirty = True
+            self._changed()
+
+        ttk.Checkbutton(guru, text=T("opt.guru_egg"), variable=guru_var,
+                        command=guru_toggled).pack(anchor="w", padx=4, pady=2)
 
     def _pg_raw(self, host):
         body = self._scroll_page(host)
