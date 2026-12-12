@@ -11,19 +11,28 @@ from i18n import tr
 from sprite_data import ANIM_HZ, BALL_ROT
 
 
-REPLAY_MAX_SECS = 20 # Maximum number of recent match seconds retained in the replay buffer.
+REPLAY_MIN_FRAMES, REPLAY_MAX_FRAMES, REPLAY_FRAME_STEP = 20, 199, 10 # Replay length slider (OPTIONS) in TORE frames; 199 is the hard cap of the original player.
+REPLAY_CHOICES = tuple(range(REPLAY_MIN_FRAMES, REPLAY_MAX_FRAMES, REPLAY_FRAME_STEP)) + (REPLAY_MAX_FRAMES,) # Slider positions: 20, 30 ... 190, 199.
+REPLAY_DEFAULT_FRAMES = 100 # Default replay length in frames.
+REPLAY_MAX_SECS = 22 # Capacity of the recording buffer: enough for 199 frames even at ~9 fps.
+REPLAY_AFTER_GOAL_SECS = 1.0 # Without "include celebration" the replay ends at most this long after the goal.
 TORE_SIG = b"BM-Ed1.3-WK\0" # TORE file signature; keep unchanged unless intentionally changing format compatibility.
 TORE_N_REC = 27 # TORE record layout constant; change only with matching encoder and decoder updates.
 TORE_FPS = int(round(ANIM_HZ)) # Replay frame rate = animation tick: each exported frame advances one phase, as in the original.
-TORE_CAM_DEAD = (4, 3) # TORE camera dead-zone values stored for replay compatibility.
-TORE_CAM_STEP = (22, 3) # TORE camera movement increments stored for replay compatibility.
+TORE_CAM_DEAD = (4, 3) # Camera dead zone (x, y) in game pixels: the camera starts moving only when the target is farther than this.
+TORE_CAM_STEP = (6, 3) # Maximum camera move per frame (x, y) in game pixels; normally it moves 1 pixel at a time.
+TORE_CAM_GAIN = 0.5 # Share of the excess distance (beyond the dead zone) covered per frame; the move is never below 1 pixel.
 TORE_LEAD_SECS = 1.0 # Seconds of context retained before a replay event.
-TORE_MAX_FRAMES = 256 # Maximum number of frames accepted in one TORE record.
+TORE_MAX_FRAMES = REPLAY_MAX_FRAMES # Maximum number of frames accepted in one TORE record (original player limit).
 TORE_RANK = {"S": 0, "B": 1, "P": 2, "L": 3, "R": 3} # Sprite-class ordering used to serialize overlapping replay records.
 TORE_GOAL_Y = 28 # Goal-line coordinate encoded into normalized TORE frames.
 DE_MAP = {"[": "\u00c4", "\\": "\u00d6", "]": "\u00dc", "{": "\u00e4", "|": "\u00f6", "}": "\u00fc"} # Character substitutions for German text in TORE files.
 DE_TABLE = {ord(k): v for k, v in DE_MAP.items()} # Precomputed Unicode translation table for the German TORE mapping.
 DE_INV = {v: k for k, v in DE_MAP.items()} # Reverse translation table used when writing German TORE text.
+
+
+def replay_frames_to_secs(frames, fps=None): # Game seconds covered by a replay of the given number of TORE frames.
+    return frames / float(max(5, int(fps or TORE_FPS)))
 
 
 def tore_cls(sid): # Map a sprite ID to its TORE replay record class.
@@ -125,10 +134,8 @@ def tore_build(snaps, author="", fps_src=60, fps=None): # Build TORE replay fram
             for a in (0, 1):
                 d = tgt[a] - cam[a]
                 if abs(d) > TORE_CAM_DEAD[a]:
-                    mv = int(round(d * (0.55, 0.35)[a]))
-                    if mv == 0:
-                        mv = 1 if d > 0 else -1
-                    cam[a] += max(-TORE_CAM_STEP[a], min(TORE_CAM_STEP[a], mv))
+                    mv = max(1, min(TORE_CAM_STEP[a], int(round((abs(d) - TORE_CAM_DEAD[a]) * TORE_CAM_GAIN)))) # Fewest pixels that keep up: 1 px per frame for a slow pan, more only when the ball runs away.
+                    cam[a] += mv if d > 0 else -mv
         frames.append((cam[0], cam[1], [recs[j] for j in tore_order(recs)]))
     return tore_pack(frames, None, author)
 
@@ -152,7 +159,8 @@ class ReplayMixin: # TORE replay capture, serialization, playback, and saving.
         frames = list(self.rec)
         if end_tick is not None:
             frames = [f for f in frames if f[0] <= end_tick]
-        n = int((secs or self.replay_secs) * 60)
+        fps = max(5, int(getattr(self.args, "tore_fps", None) or TORE_FPS))
+        n = int(min(secs or replay_frames_to_secs(self.replay_frames, fps), REPLAY_MAX_FRAMES / float(fps)) * 60) # Never longer than the 199-frame original maximum.
         frames = frames[-n:]
         if len(frames) < 30:
             self.say(tr("msg.replay_short"), (255, 200, 120), 2.5)

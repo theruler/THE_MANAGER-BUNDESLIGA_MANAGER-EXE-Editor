@@ -34,7 +34,7 @@ import sprite_data
 import stats_system
 import substitution_system
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 
 class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, single_match_system.SingleMatchMixin, stats_system.StatsMixin, agonism_system.AgonismMixin,
              restart_system.RestartMixin, input_system.InputMixin, match_log_system.MatchLogMixin, replay_system.ReplayMixin,
@@ -54,7 +54,8 @@ class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, singl
         self.lineup = [None, None]
         self.su_pick = None
         self.replay_auto = not getattr(args, "no_replay", False)
-        self.replay_secs = int(getattr(args, "replay_secs", 5) or 5)
+        self.replay_frames = int(game_utils.clamp(int(getattr(args, "replay_frames", None) or replay_system.REPLAY_DEFAULT_FRAMES), replay_system.REPLAY_MIN_FRAMES, replay_system.REPLAY_MAX_FRAMES)) # Replay length in TORE frames (20-199).
+        self.replay_cele = bool(getattr(args, "replay_cele", False)) # True: the replay runs until the end of the celebration instead of 1 s after the goal.
         self.tore_dir = getattr(args, "tore_dir", None) or "TORE_OUT"
         self.rec = collections.deque(maxlen=60 * (replay_system.REPLAY_MAX_SECS + 14))
         self.tick = 0
@@ -565,7 +566,7 @@ class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, singl
             candidates = [p for p in self.team_p[team] if p.state != "out" and p.role != "GK"]
             sc = min(candidates, key=lambda p: math.hypot(p.wx - b.wx, p.wv - b.wv)) if candidates else self.team_p[team][0]
         kinds = [k for k, w in match_config.CELE_KINDS for _ in range(w)]
-        self.goal = dict(team=team, scorer=sc, t=0.0, kick=1 - team, own=own_goal, kind=random.choice(kinds), s={}, part=set(),
+        self.goal = dict(team=team, scorer=sc, t=0.0, tick0=self.tick, kick=1 - team, own=own_goal, kind=random.choice(kinds), s={}, part=set(),
                          released=False, pairs=None)
         self.mode = "goal"
         if own_goal:
@@ -601,6 +602,7 @@ class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, singl
             getattr(self, "cele_" + g["kind"])(g, t, sc, mates)
         if t >= match_config.T_CELE and not g["released"]:
             g["released"] = True
+            g["tick_rel"] = self.tick # End of the celebration: used as replay end when "include celebration" is on.
             for p in self.players:
                 p.lift = 0.0
                 if p.state in ("cele", "down"):
@@ -615,7 +617,14 @@ class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, singl
         if t > done_t and not g.get("replayed"):
             g["replayed"] = True
             if self.replay_auto:
-                if self.start_replay(end_tick=self.tick, secs=self.replay_secs + t + 0.5):
+                after = replay_system.REPLAY_AFTER_GOAL_SECS
+                end_tick = g["tick0"] + int(after * 60)
+                fps = int(getattr(self.args, "tore_fps", None) or replay_system.TORE_FPS)
+                secs = replay_system.replay_frames_to_secs(self.replay_frames, fps)
+                if self.replay_cele and not g["own"] and g.get("tick_rel") is not None:
+                    end_tick = max(end_tick, g["tick_rel"]) # Extend the end to the end of the celebration...
+                    secs += (end_tick - g["tick0"]) / 60.0 - after # ...keeping the same pre-goal action; start_replay caps the total at 199 frames.
+                if self.start_replay(end_tick=end_tick, secs=secs):
                     return
         if t > done_t + 0.2:
             if self.time_over():
@@ -1606,7 +1615,7 @@ def main(): # Parse launch options, load resources, initialize the game, and run
     ap.add_argument("--geometria-originale", "--original-geometry", action="store_true", dest="orig_geom",
                     help="tela 320x112 come nell'editor TORE (default: tela estesa con gli angoli vicini)")
     ap.add_argument("--no-replay", action="store_true", help="replay automatico disattivato di default")
-    ap.add_argument("--replay-secs", type=int, default=None, help="durata del replay in secondi (default: opzioni salvate, altrimenti 5)")
+    ap.add_argument("--replay-frames", type=int, default=None, help="durata del replay in frame, 20-199 (default: opzioni salvate, altrimenti %d)" % replay_system.REPLAY_DEFAULT_FRAMES)
     ap.add_argument("--tore-fps", type=int, default=replay_system.TORE_FPS, help="frame al secondo dei file TORE (default %d: nel viewer imposta lo stesso fps)" % replay_system.TORE_FPS)
     ap.add_argument("--tore-dir", help="cartella dove salvare i file TORE dei replay (default: TORE_OUT accanto al programma)")
     ap.add_argument("--half", type=float, default=None, help="durata (minuti REALI) di ogni tempo (default: opzioni salvate, altrimenti 3)")
@@ -1628,8 +1637,9 @@ def main(): # Parse launch options, load resources, initialize the game, and run
     i18n.init_language(args.lang or saved.get("lang") or "en")
     if args.half is None:
         args.half = saved.get("half_min", 3.0)
-    if args.replay_secs is None:
-        args.replay_secs = saved.get("replay_secs", 5)
+    if args.replay_frames is None:
+        args.replay_frames = saved.get("replay_frames", replay_system.REPLAY_DEFAULT_FRAMES)
+    args.replay_cele = saved.get("replay_cele", False)
     args.speed_max = saved.get("speed_max", 100)
     if saved.get("replay_auto") is False:
         args.no_replay = True

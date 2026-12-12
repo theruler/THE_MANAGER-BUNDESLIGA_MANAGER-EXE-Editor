@@ -20,6 +20,7 @@ from joystick import JOY_ACTIONS, JOY_HOTSPOTS, JOY_IMG
 from graphics_system import (ART_RECTS, ART_SHEET, ART_SHEET_OF, FRAME_H, FRAME_W, NO_TRIM, SU_H, SU_W,
                              art_size)
 from match_config import SPEED_MAX_CHOICES
+from replay_system import REPLAY_CHOICES, REPLAY_MAX_FRAMES, REPLAY_MIN_FRAMES
 
 OPTIONS_FILE = "options.json"
 
@@ -47,13 +48,13 @@ def load_options(path): # Saved options as a validated dict (unknown or invalid 
     v = _num(raw.get("half_min"), 0.5, 45)
     if v is not None:
         out["half_min"] = v
-    v = _num(raw.get("replay_secs"), 1, 60)
+    v = _num(raw.get("replay_frames"), REPLAY_MIN_FRAMES, REPLAY_MAX_FRAMES)
     if v is not None:
-        out["replay_secs"] = int(v)
+        out["replay_frames"] = min(REPLAY_CHOICES, key=lambda c: abs(c - v)) # Snap to the nearest slider position.
     v = _num(raw.get("speed_max"), 1, 100)
     if v is not None:
         out["speed_max"] = int(v)
-    for k in ("slowmo", "replay_auto", "font_modern", "hints", "orig_audio"):
+    for k in ("slowmo", "replay_auto", "replay_cele", "font_modern", "hints", "orig_audio"):
         if isinstance(raw.get(k), bool):
             out[k] = raw[k]
     if "user_team" in raw and (raw["user_team"] is None or raw["user_team"] in (0, 1) and not isinstance(raw["user_team"], bool)):
@@ -86,7 +87,7 @@ class IntroMixin: # Main menu, OPTIONS, joypad mapping and intro input dispatch.
     # ---------- persistent options (DATA/options.json) ----------
     def options_snapshot(self): # Current values of everything saved in options.json.
         return dict(lang=str(T.current_language()), half_min=round(self.half_secs / 60.0, 3), slowmo=bool(self.slowmo_on),
-                    replay_auto=bool(self.replay_auto), replay_secs=int(self.replay_secs), font_modern=bool(FONTS.modern),
+                    replay_auto=bool(self.replay_auto), replay_frames=int(self.replay_frames), replay_cele=bool(self.replay_cele), font_modern=bool(FONTS.modern),
                     hints=bool(self.show_hints), user_team=self.user_team, orig_audio=bool(self.audio.orig_on), speed_max=int(self.speed_max))
 
     def save_options(self): # Write options.json; a failure is reported once as a note on the INTRO.
@@ -163,8 +164,12 @@ class IntroMixin: # Main menu, OPTIONS, joypad mapping and intro input dispatch.
             self.show_hints = hit[1]
         elif k == "orig_set":
             self.audio.set_original(hit[1])
-        elif k == "replay_secs":
-            self.replay_secs = hit[1]
+        elif k == "replay_step":
+            ch = REPLAY_CHOICES
+            pos = ch.index(self.replay_frames) if self.replay_frames in ch else min(range(len(ch)), key=lambda i: abs(ch[i] - self.replay_frames))
+            self.replay_frames = ch[max(0, min(len(ch) - 1, pos + hit[1]))]
+        elif k == "replay_cele":
+            self.replay_cele = hit[1]
         elif k == "half":
             self.half_secs = hit[1]
         elif k == "speed_step":
@@ -172,7 +177,7 @@ class IntroMixin: # Main menu, OPTIONS, joypad mapping and intro input dispatch.
             pos = ch.index(self.speed_max) if self.speed_max in ch else len(ch) - 1
             self.speed_max = ch[max(0, min(len(ch) - 1, pos + hit[1]))]
             self.speed_idx = min(self.speed_idx, self.speed_top())
-        if k in ("ctrl", "lang", "font", "replay_set", "slowmo_set", "hints_set", "orig_set", "replay_secs", "half", "speed_step"):
+        if k in ("ctrl", "lang", "font", "replay_set", "slowmo_set", "hints_set", "orig_set", "replay_step", "replay_cele", "half", "speed_step"):
             self.save_options()
 
     def su_key(self, k): # Keyboard on the intro pages.
@@ -384,29 +389,50 @@ class IntroMixin: # Main menu, OPTIONS, joypad mapping and intro input dispatch.
         x, y = SU_W - 16 - FRAME_W * scale, SU_H - 30 - FRAME_H * scale
         return self.back_button(s, hits, vx, vy, x, y, scale, pygame.Rect(SU_W - 16 - 190, SU_H - 30 - 32, 190, 32))
 
+    YN_GAP = 4 # Same space (pixels) between the YES/NO buttons horizontally and between the option rows vertically.
+
+    def _yn_size(self): # Common size of every YES/NO button: the largest of all the pictures, so none is bigger than another.
+        sz = getattr(self, "_yn_sz", None)
+        if sz is None:
+            imgs = [im for k in ("yes_on", "yes_off", "no_on", "no_off") for im in self.gfx.ui[k]]
+            sz = self._yn_sz = (max(i.get_width() for i in imgs), max(i.get_height() for i in imgs))
+        return sz
+
+    def _yn_img(self, key, idx): # YES/NO picture scaled to the common size (cached).
+        cache = self.__dict__.setdefault("_yn_cache", {})
+        k = (key, idx)
+        if k not in cache:
+            img, sz = self.gfx.ui[key][idx], self._yn_size()
+            cache[k] = img if img.get_size() == sz else pygame.transform.scale(img, sz)
+        return cache[k]
+
+    def opt_row_pitch(self): # Vertical distance between option rows = button height + the same gap used between YES and NO.
+        return self._yn_size()[1] + self.YN_GAP
+
     def _yes_no(self, s, hits, vx, vy, x, y, value, tag, enabled=True): # YES / NO picture pair (33.VGA): the lit one is the current value; disabled = darkened, no click.
-        ui = self.gfx.ui
-        h = ui["yes_on"][0].get_height()
+        w, h = self._yn_size()
         top = y + 15 - h // 2 # Vertically centred on the 30 px row used by the labels.
         for i, (key, val) in enumerate((("yes", True), ("no", False))):
             on = bool(value) == val
-            img = ui[key + ("_on" if on else "_off")][0 if enabled else 1]
-            r = img.get_rect(topleft=(x + i * (img.get_width() + 8), top))
+            img = self._yn_img(key + ("_on" if on else "_off"), 0 if enabled else 1)
+            r = img.get_rect(topleft=(x + i * (w + self.YN_GAP), top))
             s.blit(img, r)
             if enabled:
                 if r.collidepoint(vx, vy):
                     pygame.draw.rect(s, (255, 224, 90), r.inflate(4, 4), 2)
                 hits.append((r, (tag, val)))
 
-    def _speed_button(self, s, hits, vx, vy, x, y): # Long "- value +" button (33.VGA): left half = slower limit, right half = faster limit.
-        img = self.gfx.ui["speeds"][0]
+    def _speed_button(self, s, hits, vx, vy, x, y, text=None, tag="speed_step", enabled=True): # Long "- value +" button (33.VGA): left half = lower, right half = higher; also used for the replay length.
+        imgs = self.gfx.ui["speeds"]
+        img = imgs[0 if enabled or len(imgs) < 2 else 1]
         r = img.get_rect(topleft=(x, y + 15 - img.get_height() // 2))
         s.blit(img, r)
         for half, d in ((pygame.Rect(r.x, r.y, r.w // 8, r.h), -1), (pygame.Rect(r.x+r.w-25, r.y, r.w // 8, r.h), 1)):
-            if half.collidepoint(vx, vy):
-                pygame.draw.rect(s, (255, 224, 90), half.inflate(4, 4), 2)
-            hits.append((half, ("speed_step", d)))
-        self._put("%dx" % self.speed_max, 22, OPT_WHITE, r.centery, cx=r.centerx)
+            if enabled:
+                if half.collidepoint(vx, vy):
+                    pygame.draw.rect(s, (255, 224, 90), half.inflate(4, 4), 2)
+                hits.append((half, (tag, d)))
+        self._put(text if text is not None else "%dx" % self.speed_max, 22, OPT_WHITE if enabled else (120, 120, 120), r.centery, cx=r.centerx)
 
     def _num_button(self, s, hits, vx, vy, x, y, text, selected, tag, enabled=True): # Number on the 31.VGA button.
         img = self.gfx.ui["button"][0 if enabled else 1]
@@ -453,42 +479,46 @@ class IntroMixin: # Main menu, OPTIONS, joypad mapping and intro input dispatch.
 
         # Options panel: position and dimensions.
         panel_x, panel_y = 40, 100
-        panel_w, panel_h = W - 80, 580
+        panel_w, panel_h = W - 80, 625
         panel = pygame.Rect(panel_x, panel_y, panel_w, panel_h)
         self.blue_panel(s, panel)
 
+        row = self.opt_row_pitch()
         label(tr("intro.half_len"), y)
         for i, m in enumerate((1, 2, 3, 5)):
             self._num_button(s, hits, vx, vy, x_chip + i * 68, y, str(m), abs(self.half_secs - m * 60.0) < 1, ("half", m * 60.0))
-        y += 56
+        y += row
 
         label(tr("intro.speed"), y)
         self._speed_button(s, hits, vx, vy, x_chip, y)
-        y += 56
+        y += row
 
         ok_orig = bool(self.audio.orig_available)
         label(tr("intro.orig_audio"), y)
         self._yes_no(s, hits, vx, vy, x_chip, y, self.audio.orig_on and ok_orig, "orig_set", ok_orig)
         if not ok_orig:
             self._put(tr("intro.orig_missing"), 15, OPT_WHITE, y + 14, left=x_chip + 120)
-        y += 56
+        y += row
 
         label(tr("intro.hints"), y)
         self._yes_no(s, hits, vx, vy, x_chip, y, self.show_hints, "hints_set")
-        y += 56
+        y += row
 
         label(tr("intro.slowmo"), y)
         self._yes_no(s, hits, vx, vy, x_chip, y, self.slowmo_on, "slowmo_set")
-        y += 56
+        y += row
 
         label(tr("intro.replay_auto"), y)
         self._yes_no(s, hits, vx, vy, x_chip, y, self.replay_auto, "replay_set")
-        y += 56
+        y += row
 
-        label(tr("intro.replay_secs"), y)
-        for k_, m in enumerate((3, 5, 8, 10, 15)):
-            self._num_button(s, hits, vx, vy, x_chip + k_ * 68, y, str(m), self.replay_secs == m, ("replay_secs", m), self.replay_auto)
-        y += 50
+        label(tr("intro.replay_frames"), y)
+        self._speed_button(s, hits, vx, vy, x_chip, y, "%d" % self.replay_frames, "replay_step", self.replay_auto) # Slider 20-199 frames, darkened while replays are off.
+        y += row
+
+        label(tr("intro.replay_cele"), y)
+        self._yes_no(s, hits, vx, vy, x_chip, y, self.replay_cele and self.replay_auto, "replay_cele", self.replay_auto) # Darkened and not clickable while replays are off.
+        y += row
         pygame.draw.line(s, OPT_WHITE, (50, y), (W - 50, y), 4)
         y += 14
         label(tr("intro.font"), y)
@@ -496,14 +526,14 @@ class IntroMixin: # Main menu, OPTIONS, joypad mapping and intro input dispatch.
             r = pygame.Rect(x_chip + i * 160, y, 150, 30)
             self.draw_generic_button(s, r, lab, FONTS.modern == val, r.collidepoint(vx, vy))
             hits.append((r, ("font", val)))
-        y += 56
+        y += row
 
         label(tr("intro.controls"), y)
         for i, (lab, val) in enumerate(((tr("intro.ctrl_home"), 0), (tr("intro.ctrl_away"), 1), (tr("intro.ctrl_spec"), None))):
             r = pygame.Rect(x_chip + i * 160, y, 150, 30)
             self.draw_generic_button(s, r, lab, self.user_team == val, r.collidepoint(vx, vy), px=16)
             hits.append((r, ("ctrl", val)))
-        y += 56
+        y += row
 
         label(tr("intro.joymap"), y)
         jb = pygame.Rect(x_chip, y, 150, 32)
