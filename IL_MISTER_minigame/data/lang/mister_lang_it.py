@@ -81,6 +81,8 @@ TEXTS_IT = {
     'intro.on': 'SI',
     'intro.off': 'NO',
     'intro.replay_secs': 'Durata in secondi:',
+    'intro.replay_frames': 'Durata in frame (20-199):',
+    'intro.replay_cele': 'Includi celebrazione:',
     'intro.slowmo': 'Slow Motion:',
     'intro.font': 'FONT:',
     'intro.font_modern': 'MODERNO',

@@ -81,6 +81,8 @@ TEXTS_DE = {
     'intro.on': 'JA',
     'intro.off': 'NEIN',
     'intro.replay_secs': 'Dauer in Sekunden:',
+    'intro.replay_frames': 'Dauer in Frames (20-199):',
+    'intro.replay_cele': 'Jubel einschließen:',
     'intro.slowmo': 'Zeitlupe:',
     'intro.font': 'SCHRIFT:',
     'intro.font_modern': 'MODERN',

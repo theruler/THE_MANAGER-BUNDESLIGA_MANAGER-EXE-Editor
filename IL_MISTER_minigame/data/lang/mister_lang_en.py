@@ -81,6 +81,8 @@ TEXTS_EN = {
     'intro.on': 'YES',
     'intro.off': 'NO',
     'intro.replay_secs': 'Length in seconds:',
+    'intro.replay_frames': 'Length in frames (20-199):',
+    'intro.replay_cele': 'Include celebration:',
     'intro.slowmo': 'Slow motion:',
     'intro.font': 'FONT:',
     'intro.font_modern': 'MODERN',
