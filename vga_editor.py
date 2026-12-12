@@ -7,7 +7,7 @@ import unicodedata
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from tkinter import font as tkfont
-from PIL import Image, ImageTk, ImageDraw
+from PIL import Image, ImageTk, ImageDraw, ImageGrab
 
 def _hex_palette(s: str, scale: int = 1) -> list[tuple[int, int, int]]:
     return [
@@ -1779,6 +1779,8 @@ class PicEditorPanel(ttk.Frame):
         self._btn_import.grid(row=0, column=0, sticky="ew", padx=(0, 2))
         self._btn_export = ttk.Button(io_row, text="⬇ Export…", command=self._export_image, state="disabled")
         self._btn_export.grid(row=0, column=1, sticky="ew", padx=(2, 0))
+        self._btn_clip = ttk.Button(f_file, text="📋 From clipboard", command=self._paste_system_clipboard, state="disabled")
+        self._btn_clip.pack(fill=tk.X, pady=2)
         self._file_var = tk.StringVar()
         self._file_combo = ttk.Combobox(f_file, textvariable=self._file_var, values=[], state="readonly", width=18)
         self._file_combo.pack(fill=tk.X, pady=(4, 4))
@@ -1893,6 +1895,7 @@ class PicEditorPanel(ttk.Frame):
         self.bind_all(f"<{cmd_key}-C>",  lambda _e: self._copy())
         self.bind_all(f"<{cmd_key}-v>",  lambda _e: self._paste())
         self.bind_all(f"<{cmd_key}-V>",  lambda _e: self._paste())
+        self.bind_all(f"<{cmd_key}-Shift-V>", lambda _e: self._paste_system_clipboard())
         self.bind_all(f"<{cmd_key}-z>",  lambda _e: self._undo())
         self.bind_all(f"<{cmd_key}-Z>",  lambda _e: self._undo())
         self.bind_all("<Return>",        lambda _e: self._apply_paste())
@@ -2188,6 +2191,7 @@ class PicEditorPanel(ttk.Frame):
         state = "normal" if enabled else "disabled"
         self._btn_save.config(state=state)
         self._btn_import.config(state=state)
+        self._btn_clip.config(state=state)
         self._btn_export.config(state=state)
         self._btn_undo.config(state=state)
 
@@ -2299,12 +2303,21 @@ class PicEditorPanel(ttk.Frame):
         )
         if not path:
             return
+        self._import_path(path)
+
+    def _import_path(self, path: str):
+        """Import an image file from disk."""
         try:
             src = Image.open(path).convert("RGBA")
         except Exception as exc:
             messagebox.showerror("Import Error", f"Cannot open image:\n{exc}")
             return
+        self._begin_import(src, os.path.basename(path))
 
+    def _begin_import(self, src: Image.Image, label: str):
+        """Quantise `src` to the active palette and start a floating paste."""
+        if self._canvas_frame._img is None:
+            return
         iw, ih = self._canvas_frame._img.size
         sw, sh = src.size
 
@@ -2330,7 +2343,7 @@ class PicEditorPanel(ttk.Frame):
         self._canvas_frame._clipboard = quantised
         self._canvas_frame._commit_paste()
         self._canvas_frame._paste_buf = quantised.copy()
-        self._canvas_frame._paste_src = src 
+        self._canvas_frame._paste_src = src
         self._canvas_frame._paste_resize_corner = None
         self._canvas_frame._paste_pos = (0, 0)
         pw, ph = quantised.size
@@ -2340,9 +2353,39 @@ class PicEditorPanel(ttk.Frame):
         self._canvas_frame._redraw()
         self._update_selection_buttons(True)
         self._set_status(
-            f"Imported: {os.path.basename(path)} ({quantised.width}×{quantised.height})"
+            f"Imported: {label} ({quantised.width}×{quantised.height})"
             " — Paste active — drag to move  │  drag corner handle to resize (Shift or 🔒 = lock A/R)  │  Enter = commit  │  ESC = cancel"
         )
+
+    def _text_widget_has_focus(self) -> bool:
+        try:
+            w = self.focus_get()
+        except Exception:
+            return False
+        return isinstance(w, (tk.Entry, tk.Text, ttk.Entry, ttk.Combobox, ttk.Spinbox))
+
+    def _paste_system_clipboard(self) -> bool:
+        """Import an image or a copied image file from the OS clipboard."""
+        if self._canvas_frame._img is None or self._text_widget_has_focus():
+            return False
+
+        # bitmap, or image file(s) copied in the file manager
+        try:
+            clip = ImageGrab.grabclipboard()
+        except Exception as exc:
+            clip = None
+            self._set_status(f"Cannot read the clipboard: {exc}")
+            return False
+        if isinstance(clip, Image.Image):
+            self._begin_import(clip.convert("RGBA"), "clipboard image")
+            return True
+        if isinstance(clip, (list, tuple)):
+            for path in clip:
+                if isinstance(path, str) and os.path.isfile(path):
+                    self._import_path(path)
+                    return True
+        self._set_status("The clipboard contains no image.")
+        return False
 
     def _export_image(self):
         img = self._canvas_frame.get_image()
@@ -2637,6 +2680,9 @@ class PicEditorPanel(ttk.Frame):
         self._set_status("Copied to clipboard.")
 
     def _paste(self):
+        if self._canvas_frame._clipboard is None:
+            self._paste_system_clipboard()
+            return
         if self._canvas_frame.paste_selection():
             self._update_selection_buttons(True)
             self._set_status("Paste active — drag to move  │  drag corner handle to resize (Shift or 🔒 = lock A/R)  │  Enter = commit  │  ESC = cancel")
