@@ -49,7 +49,7 @@ from exe_settings_mixin import ExeSettingsMixin
 from string_codec_mixin import StringCodecMixin, TextTransactionError
 from preview_dialog import show_preview_dialog, show_integrity_dialog
 
-APP_VERSION = "2.9.16"
+APP_VERSION = "2.9.17"
 APP_TITLE = f"THE MANAGER/BMP - FLTD/BMH Editor v{APP_VERSION} ——— by TheRuler76 & Nobody"
 DEFAULT_LANGUAGE = "en"
 ICON_FILE = "THE_MANAGER_String_Editor.ico"
@@ -147,6 +147,7 @@ class DOSTranslationEditor(ExeSettingsMixin, StringCodecMixin):
         self.font_errors = []
         self.translation_pending = False
         self._last_valid_year = None
+        self._last_valid_money = [None, None]
         self._last_valid_region_a = None
         self._last_valid_region_b = None
         self._last_valid_points = None
@@ -580,6 +581,26 @@ class DOSTranslationEditor(ExeSettingsMixin, StringCodecMixin):
         self.year_spinbox.bind("<Return>", self._commit_year)
         self.year_spinbox.bind("<KP_Enter>", self._commit_year)
         self.year_spinbox.bind("<FocusOut>", self._commit_year)
+        self.money_container = ttk.Frame(settings_frame)
+        self.money_label = self._reg(ttk.Label(self.money_container, font=("Segoe UI", 9, "bold")), "header.money")
+        self.money_label.pack(side=tk.TOP, anchor="w", pady=(0, 2))
+        money_row = ttk.Frame(self.money_container)
+        money_row.pack(side=tk.TOP, anchor="w")
+        self.money_a_var = tk.StringVar()
+        self.money_b_var = tk.StringVar()
+        for suffix, label_key, var, commit, pad in (
+            ("a", "header.money.a", self.money_a_var, self._commit_money_a, (0, 4)),
+            ("b", "header.money.b", self.money_b_var, self._commit_money_b, (12, 4)),
+        ):
+            sub_label = self._reg(ttk.Label(money_row, font=("Segoe UI", 9)), label_key)
+            sub_label.pack(side=tk.LEFT, padx=pad)
+            spinbox = ttk.Spinbox(money_row, from_=self._MONEY_MIN, to=self._MONEY_MAX, increment=self._MONEY_STEP,width=11, justify=tk.CENTER, font=("Segoe UI", 9),textvariable=var, command=commit,)
+            spinbox.pack(side=tk.LEFT)
+            spinbox.bind("<Return>", commit)
+            spinbox.bind("<KP_Enter>", commit)
+            spinbox.bind("<FocusOut>", commit)
+            setattr(self, f"money_{suffix}_label", sub_label)
+            setattr(self, f"money_{suffix}_spinbox", spinbox)
         self.region_container = ttk.Frame(settings_frame)
         self.region_a_label = self._reg(ttk.Label(self.region_container, font=("Segoe UI", 9, "bold")), "header.region.a")
         self.region_a_label.pack(side=tk.LEFT, padx=(0, 8))
@@ -759,6 +780,7 @@ class DOSTranslationEditor(ExeSettingsMixin, StringCodecMixin):
         self.font_editor.set_enabled(
             bool(self.is_supported or self.bmh_game) and self.font_editor.is_supported)
         self._sync_year_widget()
+        self._sync_money_widget()
         self._sync_region_widget()
         self._sync_points_widget()
         self._sync_subst_widget()
@@ -2109,6 +2131,9 @@ class DOSTranslationEditor(ExeSettingsMixin, StringCodecMixin):
             kwargs[f"{name}_offset"] = offset
             kwargs[f"{name}_changed"] = self._range_changed(offset, size)
         kwargs["teams_changed"] = kwargs["teams_changed"] or self._winter_break_changed()
+        money_offsets = self._money_offsets()
+        kwargs["money_offset"] = money_offsets[0] if money_offsets else None
+        kwargs["money_changed"] = self._money_changed()
         kwargs["goal_frames_offset"] = self._goal_frames_offset()
         kwargs["goal_frames_changed"] = self._goal_frames_changed()
         match_flag_config = self._match_flag_config()
@@ -2194,7 +2219,7 @@ class DOSTranslationEditor(ExeSettingsMixin, StringCodecMixin):
     def _reset_state(self):
         self._invalidate_diff_preview("reset", refresh=False)
         self._init_document_state()
-        for var in (self.year_var, self.subst_gk_var, self.subst_var,self.teams_var, self.goal_frames_var, self.region_a_var, self.region_b_var):
+        for var in (self.year_var, self.money_a_var, self.money_b_var, self.subst_gk_var, self.subst_var,self.teams_var, self.goal_frames_var, self.region_a_var, self.region_b_var):
             var.set("")
         self._reset_filter_vars()
         self.filter_combos[1].config(values=("All",))
@@ -2691,7 +2716,7 @@ class DOSTranslationEditor(ExeSettingsMixin, StringCodecMixin):
 
         self._set_supported_state(True)
         for read_from_exe in (
-            self._read_year_from_exe, self._read_region_from_exe,
+            self._read_year_from_exe, self._read_money_from_exe, self._read_region_from_exe,
             self._read_points_from_exe, self._read_subst_from_exe,
             self._read_teams_from_exe, self._read_goal_frames_from_exe,
             self._read_wdl_from_exe,

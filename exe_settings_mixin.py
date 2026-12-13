@@ -127,6 +127,122 @@ class _YearMixin:
             self._update_save_state()
 
 
+class _MoneyMixin:
+    """Starting money (two values) stored as 32-bit immediates split in two 16-bit words.
+
+    profile["start_money"] = (offset_a, offset_b)
+        offset_a -> levels 0, 2-5   (low word at offset, high word at offset + _MONEY_HIGH_DELTA)
+        offset_b -> level 1         (same layout)
+    """
+
+    _MONEY_MIN = 0
+    _MONEY_MAX = 99_999_999
+    _MONEY_STEP = 100_000
+    _MONEY_HIGH_DELTA = 7
+
+    def _money_offsets(self):
+        if not self._supported_loaded():
+            return None
+        config = self.profile.get("start_money")
+        if not isinstance(config, (tuple, list)) or len(config) != 2:
+            return None
+        for offset in config:
+            if (
+                not isinstance(offset, int)
+                or isinstance(offset, bool)
+                or offset < 0
+                or offset + self._MONEY_HIGH_DELTA + 2 > len(self.exe_data)
+            ):
+                return None
+        return tuple(config)
+
+    def _money_range(self, offset):
+        return offset, self._MONEY_HIGH_DELTA + 2
+
+    def _money_changed(self):
+        offsets = self._money_offsets()
+        if offsets is None:
+            return False
+        return any(self._range_changed(*self._money_range(off)) for off in offsets)
+
+    def _money_value_at(self, offset):
+        low = int.from_bytes(self.exe_data[offset:offset + 2], "little")
+        high_offset = offset + self._MONEY_HIGH_DELTA
+        high = int.from_bytes(self.exe_data[high_offset:high_offset + 2], "little")
+        return (high << 16) | low
+
+    def _money_vars(self):
+        return (self.money_a_var, self.money_b_var)
+
+    def _sync_money_widget(self):
+        if not hasattr(self, "money_a_spinbox"):
+            return
+        if self._money_offsets() is not None:
+            if not self.money_container.winfo_manager():
+                self.money_container.pack(fill=tk.X, pady=6)
+            self.money_a_spinbox.config(state=tk.NORMAL)
+            self.money_b_spinbox.config(state=tk.NORMAL)
+            return
+        self.money_a_spinbox.config(state=tk.DISABLED)
+        self.money_b_spinbox.config(state=tk.DISABLED)
+        self.money_container.pack_forget()
+        self.money_a_var.set("")
+        self.money_b_var.set("")
+        self._last_valid_money = [None, None]
+
+    def _revert_money(self, index=None):
+        indexes = (0, 1) if index is None else (index,)
+        for i in indexes:
+            last = self._last_valid_money[i]
+            self._money_vars()[i].set("" if last is None else str(last))
+
+    def _read_money_from_exe(self):
+        offsets = self._money_offsets()
+        if offsets is None:
+            self._last_valid_money = [None, None]
+            self.money_a_var.set("")
+            self.money_b_var.set("")
+        else:
+            self._last_valid_money = [self._money_value_at(off) for off in offsets]
+            for var, value in zip(self._money_vars(), self._last_valid_money):
+                var.set(str(value))
+        self._sync_money_widget()
+
+    @staticmethod
+    def _parse_money(raw):
+        cleaned = raw.strip().replace(".", "").replace(",", "").replace(" ", "").replace("'", "")
+        return int(cleaned) if cleaned.isdigit() else None
+
+    def _commit_money(self, index, event=None):
+        offsets = self._money_offsets()
+        if offsets is None:
+            return
+        value = self._parse_money(self._money_vars()[index].get())
+        if value is None or not (self._MONEY_MIN <= value <= self._MONEY_MAX):
+            self._revert_money(index)
+            return
+        offset = offsets[index]
+        high_offset = offset + self._MONEY_HIGH_DELTA
+        low_payload = (value & 0xFFFF).to_bytes(2, "little")
+        high_payload = ((value >> 16) & 0xFFFF).to_bytes(2, "little")
+        changed = False
+        for write_offset, payload in ((offset, low_payload), (high_offset, high_payload)):
+            if bytes(self.exe_data[write_offset:write_offset + 2]) != payload:
+                self.exe_data[write_offset:write_offset + 2] = payload
+                changed = True
+        self._money_vars()[index].set(str(value))
+        self._last_valid_money[index] = value
+        if changed:
+            self._invalidate_diff_preview("money-change")
+            self._update_save_state()
+
+    def _commit_money_a(self, event=None):
+        self._commit_money(0, event)
+
+    def _commit_money_b(self, event=None):
+        self._commit_money(1, event)
+
+
 class _RegionMixin:
 
     _REGION_VARIANTS = (
@@ -1881,7 +1997,7 @@ class _CreditsMixin:
         }
 
 
-class ExeSettingsMixin(_CreditsMixin, _YearMixin, _RegionMixin, _PointsMixin, _SustMixin, _20TeamsMixin, _GoalFramesMixin, _WdlMixin, _MatchFlagMixin):
+class ExeSettingsMixin(_CreditsMixin, _YearMixin, _MoneyMixin, _RegionMixin, _PointsMixin, _SustMixin, _20TeamsMixin, _GoalFramesMixin, _WdlMixin, _MatchFlagMixin):
     pass
 
 

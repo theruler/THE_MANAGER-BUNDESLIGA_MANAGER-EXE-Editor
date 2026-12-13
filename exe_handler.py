@@ -61,6 +61,37 @@ def _winter_break_patches(start, end, start_sites=_PRO_WINTER_START_SITES,
     patches += [(off, imm(end)) for off in end_sites]
     return tuple(patches)
 
+def read_start_money_pair(data: bytes, offsets: tuple[int, int]) -> tuple[int, int]:
+    vals: list[int] = []
+    for off in offsets:
+        if off < 0 or off + 8 > len(data):
+            vals.append(0)
+            continue
+        lo = struct.unpack_from("<H", data, off)[0]
+        hi = struct.unpack_from("<H", data, off + 7)[0]
+        vals.append((hi << 16) | lo)
+    return (vals[0], vals[1])
+
+
+def patch_start_money(data: bytearray, offsets: tuple[int, int], values: tuple[int, int]) -> int:
+    patched = 0
+    for idx, off in enumerate(offsets):
+        if idx >= len(values):
+            break
+        val = max(0, min(0xFFFFFFFF, int(values[idx])))
+        if off < 0 or off + 8 > len(data):
+            continue
+        lo = val & 0xFFFF
+        hi = (val >> 16) & 0xFFFF
+        cur_lo = struct.unpack_from("<H", data, off)[0]
+        cur_hi = struct.unpack_from("<H", data, off + 7)[0]
+        if cur_lo != lo:
+            struct.pack_into("<H", data, off, lo)
+            patched += 2
+        if cur_hi != hi:
+            struct.pack_into("<H", data, off + 7, hi)
+            patched += 2
+    return patched
 
 # Per-league flag array at teams.offset + 0x10 (DS:0x226A + league; masked '??' in _1st_LEAGUE_TEAMS).
 # German stock: 01 00 00 (league 1 has the end-of-season extra match, the calendar codes 0x10 in slots 91/92).
@@ -155,6 +186,7 @@ GAME_PROFILES = {
         "code_ptrs":   [(0x2DEB3, 0x58226), (0x2DEFA, 0x58236)],
         "fixed_strings": [(0x56174, 8)],
         "code_year": 0x12A18,
+        "start_money": (0x132DC, 0x132FA),
         "code_year_max": [(0x130d2, 0x2d257, 0x3967a), (0x0833)],
         "code_year-1963": (0x12A0E, 0x30bce),
         "code_year+1": (0x10EB9, 0x1103D, 0x12C80, 0x12F2E, 0x12FD0, 0x13050, 0x13097, 0x131F4, 0x13354, 0x29D91, 0x3B16D),
@@ -266,11 +298,11 @@ GAME_PROFILES = {
         "immutable_signature": {
             "header_size": 0x6CB0,
             "relocation_table_offset": 0x1C,
-            "relocation_count": 6946,
+            "relocation_count": [6946,6940],
             "relocation_topology_sha256": [
                 "8D0F8560784383D50D92DB5902B9ABF4ADA29D34035CD6FE18F14E2EEE29611E",
                 "7A3E76BF470E0CC8F760A9BB231BC25EEDBA7E70EFEA434BD0F810FBC4155AE1", # patch conceded points in history with 3 points rule
-                "7FCD1D3E7A01588F3135160EFF706E905DE3EE2E679020FA24DD77A03F5276E6", # patch labels like Amiga's screens
+                "A5D451E0485445E161CBC1118FA3D68FC95BCAF0F661B39E6F46E46DB2208211", # patch labels like Amiga's screens + internal scene playback
             ],
             "entry_cs": 0x3A01,
             "entry_ip": 0x0016,
@@ -818,7 +850,11 @@ def _matches_immutable_profile(data, profile_name, profile, verbose=False, colle
     ]
     failed = False
     for name, got, expected in checks:
-        ok = got == expected
+        if name == "relocation_count" and isinstance(expected, (list, tuple, set)):
+            ok = got in expected
+        else:
+            ok = got == expected
+    
         if name == "reloc_sha256":
             if ok:
                 status = f"ok  ({topology['sha256']})"
@@ -826,9 +862,17 @@ def _matches_immutable_profile(data, profile_name, profile, verbose=False, colle
                 expected_list = [expected_sha] if isinstance(expected_sha, str) else list(expected_sha)
                 status = f"FAIL  got={topology['sha256']}  expected={expected_list}"
         else:
-            got_s      = got      if isinstance(got, str)  else hex(got)
-            expected_s = expected if isinstance(expected, str) else hex(expected)
+            got_s = got if isinstance(got, str) else hex(got)
+    
+            if isinstance(expected, str):
+                expected_s = expected
+            elif isinstance(expected, (list, tuple, set)):
+                expected_s = "[" + ", ".join(hex(v) if isinstance(v, int) else str(v) for v in expected) + "]"
+            else:
+                expected_s = hex(expected)
+    
             status = "ok" if ok else f"FAIL  got={got_s}  expected={expected_s}"
+    
         emit(f"[detect:{pname}]   {name}: {status}")
         if not ok:
             failed = True
