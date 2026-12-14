@@ -37,7 +37,7 @@ Executable profiles are detected automatically. File names do not matter.
 
 Strings can be modified and enlarged at will.
 
-<img width="1287" height="932" alt="image" src="https://github.com/user-attachments/assets/4c121d91-2300-4896-aee1-b1df7aa64bd6" />
+<img width="1047" height="809" alt="immagine" src="https://github.com/user-attachments/assets/e5de12d6-01a2-41ff-9964-9c80eec229dd" />
 
 
 ## Font Editor
