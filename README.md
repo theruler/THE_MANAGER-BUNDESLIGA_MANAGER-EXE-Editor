@@ -82,12 +82,12 @@ Only England features:
 
 A visual newspaper editor can be selected to better edit the lines. Tags can be moved, deleted or added.
 
-<img width="1177" height="973" alt="immagine" src="https://github.com/user-attachments/assets/a94d8583-b036-484b-b420-5fddad49dd67" />
+<img width="1041" height="939" alt="immagine" src="https://github.com/user-attachments/assets/58ce9f2e-eef2-4ddd-9b24-70db88a0daab" />
 
 
 ## Executable extension option
 
-To make more room for the strings and newspaper, an option to enlarge the original executables has been added for all the supported versions.
+To have more room for the strings and newspaper, an option to enlarge the original executables has been added for all the supported versions.
 
 
 ## MANA.DAT editor
