@@ -34,7 +34,7 @@ import sprite_data
 import stats_system
 import substitution_system
 
-VERSION = "1.6.5"
+VERSION = "1.6.6"
 
 class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, single_match_system.SingleMatchMixin, stats_system.StatsMixin, agonism_system.AgonismMixin,
              restart_system.RestartMixin, input_system.InputMixin, match_log_system.MatchLogMixin, replay_system.ReplayMixin,
@@ -469,7 +469,7 @@ class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, singl
             self.begin_walkon(1 - self.first_kick)
 
 
-    def call_foul(self, off, victim, yellow_p, red_p, fall=True, spot=None): # Register a foul and start its associated referee and player reactions.
+    def call_foul(self, off, victim, yellow_p, red_p, fall=True, spot=None, sim=False): # Register a foul and start its associated referee and player reactions.
         rs = self.restart if self.mode == "restart" else None
         if rs is not None and rs.get("kind") == "goalkick":
             return
@@ -494,7 +494,11 @@ class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, singl
         self.foul = dict(off=off, victim=victim, card=card, kind="penalty" if in_box else "free", spot=spot, t=0.0, shown=False)
         b.owner, b.vx, b.vv, b.vz = None, 0.0, 0.0, 0.0
         self.stats["fouls"][off.team] += 1
-        self.log_event(i18n.tr("ev.foul", off=off.label(), victim=victim.label(), team=match_config.TEAM_NAMES[off.team]), team=off.team)
+        if sim: # Simulation: the diver is booked, the free kick goes to the opponents; say so in the log.
+            txt = i18n.tr("ev.simulation", p=off.label(), victim=victim.label(), team=match_config.TEAM_NAMES[off.team], other=match_config.TEAM_NAMES[victim.team])
+            self.log_event(txt, team=off.team)
+        else:
+            self.log_event(i18n.tr("ev.foul", off=off.label(), victim=victim.label(), team=match_config.TEAM_NAMES[off.team]), team=off.team)
         if fall:
             self.begin_action(victim, "fall", "E" if victim.dx >= 0 else "W")
         for p in self.players:
@@ -530,7 +534,7 @@ class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, singl
                 ckey, ccol, csecs = ("ev.card_red_second" if second else "ev.card_red"), (255, 90, 90), 5
             self.log_event(i18n.tr(ckey, p=off.label(), team=match_config.TEAM_NAMES[off.team]), ccol, csecs)
             self.audio.react("card")
-        end_t = 3.6 if f["card"] else 2.2
+        end_t = 2.8 if f["card"] else 1.2 # Was 3.6 / 2.2: the card itself still holds the restart until it has been shown (ref.card_t).
         if f["t"] > end_t and not self.ref.card and (f["shown"] or not f["card"]):
             if f["card"] == "R" or off.yellow >= 2:
                 off.red = True
@@ -579,7 +583,7 @@ class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, singl
         b.owner = None
         b.vx *= 0.25
         b.vv *= 0.25
-        b.vz = 0.0
+        b.vz = min(b.vz, 0.0) - match_config.GOAL_NET_DROP # The net squashes the ball down as it enters.
         self.big = (i18n.tr("big.goal", team=match_config.TEAM_NAMES[team]), 4.0)
         self.audio.play("net")
         self.audio.play("whistle")
@@ -930,7 +934,7 @@ class Game(intro_system.IntroMixin, championship_system.ChampionshipMixin, singl
         if geometry.in_box_fn(p.wx, p.wv, own_gx):
             return # Never turn a dive inside the own box into a penalty for the opponent.
         spot = (game_utils.clamp(p.wx, 3.0, geometry.L - 3.0), game_utils.clamp(p.wv, geometry.V_TOP + 1.0, geometry.V_BOT - 1.0))
-        self.call_foul(p, opp, 1.0, 0.0, fall=False, spot=spot)
+        self.call_foul(p, opp, 1.0, 0.0, fall=False, spot=spot, sim=True)
 
     def simulate_dive(self, p): # C with the ball: dive. A foul is possible only when an opponent is close and the key is not being spammed.
         spam = self.sim_spam()

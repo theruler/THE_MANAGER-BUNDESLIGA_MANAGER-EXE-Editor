@@ -9,7 +9,7 @@ from geometry import (
 )
 from i18n import tr
 from match_config import (AIR_MIN_Z, BALL_GRAVITY, BLOCK_CHANCE, BOX_EXIT_SPEED, CARRY_TOL_T, CARRY_TOL_V, DRIBBLE_OFF, FAST_BALL_SPEED,
-                          INJURED_SPEED_K, KEEPER_CATCH_HEIGHT, KEEPER_CATCH_RADIUS, KEEPER_CORNER_K, KEEPER_FAR_FULL,
+                          GOAL_NET_PULL, GOAL_ROUTE_MARGIN, INJURED_SPEED_K, KEEPER_CATCH_HEIGHT, KEEPER_CATCH_RADIUS, KEEPER_CORNER_K, KEEPER_FAR_FULL,
                           KEEPER_FAR_START, KEEPER_FREEKICK_READ, KEEPER_READ_BONUS, KEEPER_REACH_K, KEEPER_SAVE_BASE, KEEPER_READ_SKILL_RANGE,
                           KEEPER_SAVE_MAX, KEEPER_SAVE_MIN, KEEPER_SPEED_K, PLAYER_CATCH_HEIGHT, PLAYER_CATCH_RADIUS, PENALTY_READ_BASE, PENALTY_READ_SKILL,
                           PLAYER_INTERCEPT_RADIUS, PLAYER_SPEED, REACH_FIRST, REF_NEAR, STRIKE_REACH, TAKER_STALL_SECS,
@@ -177,7 +177,7 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
                 self.dribble(h)
             elif self.mode in ("play", "goal") or (self.mode == "outball" and self.outball["phase"] == "roll"):
                 self.free_ball(h)
-            self.ball_goal_collide(prev)
+            self.ball_goal_collide(prev, h)
             if self.mode == "play":
                 if b.owner is None:
                     self.check_ball_events(prev)
@@ -201,7 +201,7 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
             b.vx *= -0.3
         b.px, b.gy = px, gy
 
-    def ball_goal_collide(self, prev): # Resolve ball collisions with the goal frame and net.
+    def ball_goal_collide(self, prev, h=1.0 / 120.0): # Resolve ball collisions with the goal frame and net.
         b = self.ball
         over = bool(getattr(b, "over_bar", False))
         if not over and b.z <= GOAL_H + BAR_HI:
@@ -222,6 +222,10 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
                         b.vz = -b.vz * 0.35
                     b.vx *= 0.8
                     b.vv *= 0.8
+            elif in_depth and self.mode == "goal" and b.owner is None: # Scored ball inside the net: it is pushed down, never up.
+                if b.vz > 0.0:
+                    b.vz = 0.0
+                b.vz = max(b.vz - GOAL_NET_PULL * h, -34.0) # Stay above the bounce threshold (-35): a squashed ball drops, it does not hop.
             elif in_depth and GOAL_NET_H < b.z <= GOAL_H + BAR_HI:
                 b.z = GOAL_NET_H
                 b.vz = -abs(b.vz) * 0.3
@@ -563,11 +567,17 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
         tx, tv = p.tx, p.tv
         if p.state == "leaving":
             tx, tv = self.gate_point(p, V_MAX_P)
+        routed = False
+        if p.role != "GK": # Never push against the posts or the back of the net: walk around the goal.
+            wp = self.goal_route(p, tx, tv)
+            if wp is not None:
+                tx, tv, routed = wp[0], wp[1], True
         dx, dv = tx - p.wx, tv - p.wv
         d = math.hypot(dx, dv)
-        if d < 1.2:
+        if d < 1.2 and not routed:
             return 0.0, 0.0
-        s = spd * min(1.0, d / 9.0 + 0.15)
+        d = max(d, 1e-6)
+        s = spd if routed else spd * min(1.0, d / 9.0 + 0.15)
         vx, vv = dx / d * s, dv / d * s
         if not p.ctrl and not unstick:
             if getattr(self, "champ_headless", False): # Fast championship simulation: the push of the team-mates is recomputed every PUSH_TICKS steps.
@@ -584,6 +594,60 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
                     vx += ex / dd * (12.0 - dd) * 2.2
                     vv += ev / dd * (12.0 - dd) * 2.2
         return vx, vv
+
+    @staticmethod
+    def _seg_hits_rect(ax, ay, bx, by, x0, x1, y0, y1): # Liang-Barsky: does the segment A-B cross the rectangle?
+        t0, t1 = 0.0, 1.0
+        for p_, q_ in ((ax - bx, ax - x0), (bx - ax, x1 - ax), (ay - by, ay - y0), (by - ay, y1 - ay)):
+            if abs(p_) < 1e-9:
+                if q_ < 0.0:
+                    return False
+                continue
+            r = q_ / p_
+            if p_ < 0.0:
+                if r > t1:
+                    return False
+                t0 = max(t0, r)
+            else:
+                if r < t0:
+                    return False
+                t1 = min(t1, r)
+        return t0 <= t1
+
+    def goal_route(self, p, tx, tv): # Waypoint around the goal (posts + net) when the straight way to the target runs into it, else None. Without it a player behind the goal line, or beside a post, pushes against the solid goal and runs on the spot.
+        px, pv = p.wx, p.wv
+        v0, v1 = V_GC - HALF_MOUTH, V_GC + HALF_MOUTH
+        e, m = 0.2, GOAL_ROUTE_MARGIN
+        for gx, out in ((0.0, -1.0), (L, 1.0)):
+            d0, d1 = out * (px - gx), out * (tx - gx)
+            if (d0 <= 0.0 and d1 <= 0.0) or (d0 >= GOAL_D + e and d1 >= GOAL_D + e):
+                continue
+            if (pv < v0 - e and tv < v0 - e) or (pv > v1 + e and tv > v1 + e):
+                continue
+            if 0.0 < d1 < GOAL_D + e and v0 - e <= tv <= v1 + e: # The target is in the net itself (somebody fetching the ball): go straight.
+                continue
+            if 0.0 < d0 < GOAL_D and v0 < pv < v1: # Inside the goal with a target outside: leave through the mouth first.
+                return gx - out * m, clamp(pv, v0 + 1.0, v1 - 1.0)
+            if not self._seg_hits_rect(d0, pv, d1, tv, 0.0, GOAL_D + e, v0 - e, v1 + e):
+                continue
+            best = None
+            for dc in (-m, GOAL_D + m):
+                for vc in (v0 - m, v1 + m):
+                    cx = gx + out * dc
+                    if not 4.0 <= w2s(cx, vc)[0] <= FW - 4.0: # A corner outside the visible field cannot be reached.
+                        continue
+                    if math.hypot(cx - px, vc - pv) < 1.5: # Already there: the next corner is the way on.
+                        continue
+                    if self._seg_hits_rect(d0, pv, dc, vc, 0.0, GOAL_D + e, v0 - e, v1 + e):
+                        continue
+                    cost = math.hypot(cx - px, vc - pv) + math.hypot(tx - cx, tv - vc)
+                    if self._seg_hits_rect(dc, vc, d1, tv, 0.0, GOAL_D + e, v0 - e, v1 + e):
+                        cost += 60.0 # Prefer a corner from which the target is in sight.
+                    if best is None or cost < best[0]:
+                        best = (cost, cx, vc)
+            if best is not None:
+                return best[1], best[2]
+        return None
 
     def team_push(self, p): # Velocity added to p to keep him away from his team-mates (the loop of desired_velocity, with a cheap distance test).
         px, pv, rx, rv = p.wx, p.wv, 0.0, 0.0

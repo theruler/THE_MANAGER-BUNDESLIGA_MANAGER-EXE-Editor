@@ -58,7 +58,11 @@ class InputMixin: # Keyboard, mouse, and joystick input handling.
             if self.mode == "intro" and self.options_open:
                 self.options_open, self.lang_open = False, False
                 return None
-            if self.mode in ("intro", "full"):
+            if self.mode == "full": # Full time: back to the main menu (the match is already logged), not out of the program.
+                self.abort_match(log=False)
+                self.menu_page = "main"
+                return None
+            if self.mode == "intro":
                 return "quit"
             self.confirm_exit = True
             return None

@@ -178,6 +178,9 @@ THROW_PX = {"N": 0.0, "S": 4.0} # Vertical pixel offset of a throw-in taker outs
 # ---- Goal sequence ----
 CELE_KINDS = (("huddle", 2), ("slide", 2), ("lift", 2), ("brawl", 2), ("train", 2), ("dance", 2)) # Celebration types and participant counts.
 T_CELE, T_AFTER = 5.6, 2.6 # Celebration duration and post-celebration delay.
+GOAL_NET_DROP = 30.0 # Downward speed given to a ball that has just crossed the goal line (the net squashes it down).
+GOAL_NET_PULL = 90.0 # Extra downward acceleration while the scored ball is still inside the goal.
+GOAL_ROUTE_MARGIN = 3.0 # Distance a walking player keeps from the posts and the back of the net when he has to go around the goal.
 GOAL_RETURN_DELAY = 1.5 # Delay before the conceding team starts returning to the centre.
 GOAL_FETCH_MAX = 25.0 # Safety limit before kickoff is forced if the ball is not returned.
 

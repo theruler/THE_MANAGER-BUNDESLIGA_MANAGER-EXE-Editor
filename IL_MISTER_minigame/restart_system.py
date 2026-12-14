@@ -334,7 +334,7 @@ class RestartMixin: # Restart setup, taker placement, AI takers and resume logic
             rs["pin_taker"] = True
             # Keep the reached longitudinal position and align only the feet to the target depth.
             rs["pin_pos"] = (tk.wx, tk.wv)
-        minw = dict(kickoff=1.3, throw=0.8, goalkick=0.8, corner=1.8, free=1.9, penalty=2.4)[rs["kind"]]
+        minw = dict(kickoff=1.3, throw=0.8, goalkick=0.8, corner=1.5, free=1.0, penalty=1.8)[rs["kind"]]
         box_free = True
         manual_box_block = False
         if self.restart_box_gx(rs) is not None: # Goal kick, or free kick inside the taker's own area.
@@ -377,7 +377,7 @@ class RestartMixin: # Restart setup, taker placement, AI takers and resume logic
             return
         if rs["ready"] and not tk.busy():
             idle_limit = 1.2 if rs["kind"] == "goalkick" else 4.0
-            if rs["t"] - rs["ready_t"] > 0.55 and (not tk.ctrl or self.idle_t > idle_limit):
+            if rs["t"] - rs["ready_t"] > 0.30 and (not tk.ctrl or self.idle_t > idle_limit):
                 self.ai_take_restart(tk, rs)
         elif rs["t"] > (KICKOFF_WALK_MAX + 10.0 if rs.get("walk") else 14.0) and not tk.busy() and not manual_box_block:
             self.ai_take_restart(tk, rs)

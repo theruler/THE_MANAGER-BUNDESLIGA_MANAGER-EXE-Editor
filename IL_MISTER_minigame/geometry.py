@@ -155,9 +155,9 @@ def depth_slow(dx, dv): # Calculate the perspective speed factor for movement at
     return n / math.hypot(dx, dv / BALL_DEPTH_K)
 
 
-GOAL_H = 10.0 # Goal height in world units.
+GOAL_H = 8.5 # Goal height in world units: a ball crossing the line below this height is a goal (was 10.0, which made shots under the bar look outside the mouth).
 POST_T = 1.2 # Goalpost thickness in world units.
-BAR_LO, BAR_HI = 1.0, 1.0 # Lower/Upper vertical scale factor for the crossbar collision shape.
+BAR_LO, BAR_HI = 1.0, 1.8 # Crossbar thickness: a ball crossing the line between GOAL_H and GOAL_H + BAR_HI hits the bar (was 1.0: too thin, the bar almost never rang); above it the ball is over.
 L = _PERSP_WREF
 
 
