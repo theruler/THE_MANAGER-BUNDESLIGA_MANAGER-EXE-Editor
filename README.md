@@ -51,10 +51,12 @@ Accented letters can be modified and replaced. Width of the single char can be a
 The following rules can be changed directly from the "Options" Tab of the editor for all supported executable profiles.
 
 - Starting Year editor
+- Starting money changer
 - Region Changer
 - Points per victory rule changer (2/3)
 - Maximum in-match substitutions for Goalkeeper and rest of the team
 - Number of teams for the first division legue (18/20)
+-  Credits editor (BMP german version only)
 - Region Changer:
 
 The Region Changer uses the original country configuration present in the game executables.
@@ -73,9 +75,7 @@ Only Germany fetaures:
 Only England features:
 - ST, ND, RD, TH added to the date days and match minutes
 
-
-<img width="711" height="572" alt="immagine" src="https://github.com/user-attachments/assets/0c4b0dc4-3ff4-4788-a169-3529874712c8" />
-
+<img width="1045" height="614" alt="immagine" src="https://github.com/user-attachments/assets/1c54a431-cbb9-4634-9f16-4b594eee43b8" />
 
 
 ## Newspaper built-in visual editor
