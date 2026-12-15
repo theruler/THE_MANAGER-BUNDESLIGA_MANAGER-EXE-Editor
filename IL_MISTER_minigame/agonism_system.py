@@ -27,7 +27,7 @@ from stats_system import lerp, norm
 from match_config import (AGON_AI_RATE, AGON_AI_SWING, AGON_CHASE_BONUS, AGON_DEFAULT, AGON_INJURY_RANGE,
                           AGON_INTERCEPT_RANGE, AGON_PACE_RANGE, AGON_RECOVERY_BONUS, AGON_STEP, FAT_BENCH_K,
                           FAT_DEAD, FAT_EXHAUST_FROM, FAT_FITNESS_RANGE, FAT_FORM_RANGE, FAT_GK_WORK, FAT_HALF_RECOVER,
-                          FAT_INJURY_K, FAT_OFF_STATES, FAT_RATE_DOWN, FAT_RATE_UP, FAT_SHOW, FAT_SPEED_MAX,
+                          FAT_INJURY_K, FAT_OFF_STATES, FAT_ACT_NEUTRAL, FAT_RATE_DOWN, FAT_RATE_UP, FAT_SHOW, FAT_SPEED_MAX,
                           FAT_SWEAT_OFF, FAT_SWEAT_ON, FAT_WALK_K, FAT_WORK_REF)
 
 
@@ -169,9 +169,10 @@ class AgonismMixin: # Per-team agonism level: state, behaviour multipliers, slid
                 work = clamp(math.hypot(p.vx, p.vv) / max(1.0, p.speed) / FAT_WORK_REF, 0.0, 2.2)
                 if p.role == "GK":
                     work *= FAT_GK_WORK
-                if up > 0.0 and playing:
-                    f += FAT_RATE_UP * up * work * resist * mdt
-                elif down > 0.0:
+                if playing: # Fatigue follows the distance run (work = speed x time); the agonism bar scales the price: 0 % at 0 %, FAT_ACT_NEUTRAL at 50 %, 100 % at 100 %.
+                    act = FAT_ACT_NEUTRAL * (1.0 + e) if e < 0.0 else FAT_ACT_NEUTRAL + (1.0 - FAT_ACT_NEUTRAL) * up
+                    f += FAT_RATE_UP * act * work * resist * mdt
+                if down > 0.0:
                     f -= FAT_RATE_DOWN * down * (1.0 - 0.4 * min(work, 1.0)) / resist * mdt
                 d[sq] = clamp(f, 0.0, 1.0)
             for sq in list(d): # Bench: always resting.

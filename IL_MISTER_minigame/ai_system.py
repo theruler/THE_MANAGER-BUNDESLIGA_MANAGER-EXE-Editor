@@ -11,7 +11,8 @@ from match_config import (AERIAL_BACK_MAX, AERIAL_CLEAR_DIST, AERIAL_EDGE, BICYC
                           DIVE_HEADER_MIN, DIVE_HEADER_REACH, FWD_GOAL_MARGIN, FWD_LEAD_MAX, FWD_LEAD_MIN,
                           FWD_RUN_BASE, FWD_RUN_SKILL, FWD_SIDE, GK_DRIBBLE_CHALLENGE_CHANCE,
                           GK_DRIBBLE_CHALLENGE_DISTANCE, GK_DRIBBLE_CHALLENGE_RADIUS, GK_DRIBBLE_RETRY_SECS,
-                          IDLE_AI, BALL_GRAVITY, KEEPER_CATCH_HEIGHT, LEASH_U, LEASH_W, LONG_PASS_BASE, LONG_PASS_BIAS, LONG_PASS_FROM,
+                          IDLE_AI, BALL_GRAVITY, KEEPER_CATCH_HEIGHT, LEASH_U, LEASH_W, LONG_PASS_BASE, LONG_PASS_BIAS, OPEN_FREE_R, OPEN_GAIN, OPEN_LANE, OPEN_PASS_MIN_HOLD, OPEN_PASS_P, OPEN_SWITCH_W,
+                          STAND_TACKLE_P, STAND_TACKLE_RANGE, LONG_PASS_FROM,
                           LONG_PASS_FULL, LONG_SHOT_FROM, LONG_SHOT_PROB, LONG_SHOT_TO, MARK_DIST, MARK_MOVE_THRESHOLD,
                           COVER_DIST, MARK_AGON_RANGE, MARK_BALL_SIDE, MARK_BOX_DEPTH, MARK_SKILL_RANGE, MARK_THREAT_R, MAX_MARK_BOX,
                           MARK_R, MARK_STICKY_MARGIN, MAX_MARK, PLAYER_CATCH_RADIUS, ROLE_ORDER, SAVE_HORIZON, SAVE_MAX_HEIGHT,
@@ -436,10 +437,15 @@ class AIMixin: # AI decisions for player selection, tactics, goalkeepers, restar
                 p.dec = random.uniform(0.4, 0.9) * self.agon_mul(p.team, 1.4, 0.7) # Agonism: how often he tries.
                 ux, uv = unit(own.wx - p.wx, own.wv - p.wv)
                 r = random.random()
-                stand_p = 0.32 * self.agon_mul(p.team, 0.75, 1.35)
+                stand_p = STAND_TACKLE_P * self.agon_mul(p.team, 0.75, 1.35)
                 slide_p = (0.08 + 0.14 * p.aggr) * 2.0 * self.agon(p.team) # None at 0 %, the original odds at 50 %, double at 100 %.
                 if r < stand_p:
-                    self.start_tackle(p, ux, uv, "stand")
+                    # The standing tackle touches at the contact frame (~0.075 s): go in only when the carrier will be in reach THEN, not now.
+                    gap = math.hypot(own.wx + own.vx * 0.075 - (p.wx + p.vx * 0.06), own.wv + own.vv * 0.075 - (p.wv + p.vv * 0.06))
+                    if gap < STAND_TACKLE_RANGE:
+                        self.start_tackle(p, ux, uv, "stand")
+                    else:
+                        p.dec = 0.10 # Not yet in reach: look again very soon.
                 elif dd > 7.5 and r < stand_p + slide_p:
                     self.start_tackle(p, ux, uv, "slide")
         elif tag == "cover":
@@ -616,6 +622,37 @@ class AIMixin: # AI decisions for player selection, tactics, goalkeepers, restar
             self.log_move("volley", p)
             self.start_kick(p, dx, dv, 250.0, self.lob_lift(togoal, 250.0, 4.0), "shot", err=(1.05 - p.skill) * 0.12, special=True, steer=True)
 
+    def open_pass_option(self, p, press): # (score, mate, x, v) of a team-mate in space and in a better position, or None. Only now and then: chance per decision grows with the carrier's Skill (vision) and falls with the team's aggression (a direct, high-pressing team plays forward on its own).
+        if p.hold_t < OPEN_PASS_MIN_HOLD or press < 9.0:
+            return None
+        if random.random() >= OPEN_PASS_P * (0.6 + 0.8 * norm(self.pstats(p)[1])) * self.agon_mul(p.team, 1.35, 0.75):
+            return None
+        d = self.att[p.team]
+        opp = self.opponents(p.team)
+        crowd = sum(1 for o in opp if math.hypot(o.wx - p.wx, o.wv - p.wv) < 32.0)
+        best = None
+        for q in self.team_p[p.team]:
+            if q is p or q.role == "GK" or q.state in ("out", "leaving") or q.fallen():
+                continue
+            qx, qv = q.wx + q.vx * 0.4, q.wv + q.vv * 0.4
+            dist = math.hypot(qx - p.wx, qv - p.wv)
+            if dist < 30.0 or dist > 190.0:
+                continue
+            nq = min([math.hypot(o.wx - qx, o.wv - qv) for o in opp] or [99.0])
+            if nq < OPEN_FREE_R:
+                continue
+            lane = min([seg_dist(o.wx, o.wv, p.wx, p.wv, qx, qv) for o in opp] or [99.0])
+            if lane < OPEN_LANE:
+                continue
+            gain = (qx - p.wx) * d
+            switch = crowd >= 2 and abs(qv - p.wv) >= OPEN_SWITCH_W * PITCH_W and nq >= OPEN_FREE_R + 6.0 # Switch of play away from a crowded side.
+            if gain < OPEN_GAIN and not switch:
+                continue
+            score = gain * 0.5 + nq * 0.8 + min(lane, 30.0) * 0.3 - dist * 0.05 + (25.0 if switch else 0.0) + random.uniform(0.0, 6.0)
+            if best is None or score > best[0]:
+                best = (score, q, qx, qv)
+        return best
+
     def best_pass(self, p, aim=None, cone=0.55): # Rank available passing options using their targets and nearby opponents.
         d = self.att[p.team]
         opp = self.opponents(p.team)
@@ -740,6 +777,10 @@ class AIMixin: # AI decisions for player selection, tactics, goalkeepers, restar
             prob = LONG_SHOT_PROB * (0.45 + 0.55 * self.long_k(p)) * (0.4 if block < 6 else 1.0)
             if random.random() < prob:
                 return self.ai_shoot(p)
+        if to_goal > 70:
+            bp = self.open_pass_option(p, press) # Now and then: open play, a pass to a team-mate who has found space.
+            if bp:
+                return self.ai_pass(p, bp)
         press_r = 17.0 * self.agon_mul(p.team, 1.35, 0.8) # Agonism: a cautious team gets rid of the ball earlier under pressure.
         if p.hold_t > 0.3 and (press < press_r or p.hold_t > 1.1 or random.random() < 0.10):
             bp = self.best_pass(p)
