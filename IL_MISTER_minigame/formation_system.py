@@ -3,9 +3,10 @@ import math
 from game_utils import clamp, unit
 from geometry import L, PITCH_W, V_TOP
 from i18n import tr
-from match_config import (AGON_LINE_PUSH, DEFAULT_FORMATION, DEF_LINE_U, DEF_MIN_U, FWD_LINE_U, LANE_MARGIN,
+from match_config import (AGON_LINE_PUSH, DEFAULT_FORMATION, DEF_LINE_U, DEF_MIN_U, DRIFT_FATIGUE_K, DRIFT_SKILL_RANGE, FAT_LINE_DROP, FWD_LINE_U, LANE_MARGIN,
+                          ROLE_POSS_U,
                           KEEP_OFF, LAT_K, ROLE_K, ROLE_ORDER, ROLE_POOLS, TEAM_NAMES, WIDE_BONUS, ZONE_U, FORMATION_LAYOUTS)
-from stats_system import rating
+from stats_system import norm, rating
 
 
 FORMATIONS = {} # Runtime registry of available formations from match_config.py.
@@ -74,16 +75,24 @@ class FormationMixin: # Formation slots, tactical zones, roles, and player posit
         w = clamp(w, p.zw[0] - mw, p.zw[1] + mw)
         return (u * L if self.att[p.team] > 0 else (1.0 - u) * L), V_TOP + w * PITCH_W
 
+    def drift_k(self, p): # Size of a player's idle wandering: small for a skilled player, larger when he is tired.
+        if p.role == "GK":
+            return 1.0
+        k = DRIFT_SKILL_RANGE[0] + (DRIFT_SKILL_RANGE[1] - DRIFT_SKILL_RANGE[0]) * norm(self.pstats(p)[1])
+        return k * (1.0 + DRIFT_FATIGUE_K * self.tired(p))
+
     def home_pos(self, p, bx, bv, poss): # Calculate a player's home position from its role, slot, and possession state.
         d = self.att[p.team]
         bu = bx / L if d > 0 else 1 - bx / L
         bw = (bv - V_TOP) / PITCH_W
-        u = p.base_u + p.drift[0] + (bu - 0.5) * ROLE_K[p.role]
-        if p.role in ("MID", "FWD"):
-            u += 0.06 if poss else -0.04
+        dk = self.drift_k(p)
+        u = p.base_u + p.drift[0] * dk + (bu - 0.5) * ROLE_K[p.role]
+        u += ROLE_POSS_U.get(p.role, (0.0, 0.0))[0 if poss else 1] # The whole team (defenders too) steps up with the ball and drops without it.
         u += (self.agon(p.team) - 0.5) * AGON_LINE_PUSH.get(p.role, 0.0) # Agonism: deep and compact at 0 %, high line at 100 %.
+        if p.role != "GK":
+            u -= FAT_LINE_DROP * self.tired(p) # Tired legs: the line sinks (fatigue comes from agonism_system, resisted by Fitness / Form).
         u = clamp(u, p.zu[0], p.zu[1])
-        w = clamp(p.base_w + p.drift[1] + (bw - 0.5) * (0.15 if p.role == "GK" else LAT_K), p.zw[0], p.zw[1])
+        w = clamp(p.base_w + p.drift[1] * dk + (bw - 0.5) * (0.15 if p.role == "GK" else LAT_K), p.zw[0], p.zw[1])
         hx, hv = (u * L if d > 0 else (1 - u) * L), V_TOP + w * PITCH_W
         if p.role != "GK":
             if math.hypot(hx - bx, hv - bv) < KEEP_OFF:

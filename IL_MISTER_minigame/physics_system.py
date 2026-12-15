@@ -3,12 +3,14 @@ import random
 
 from ball_model import step_ball_physics
 from game_utils import clamp, dir8, unit
+from stats_system import norm
 from geometry import (
     BAR_HI, BOX_D, depth_k, depth_k_player, depth_slow, depth_v_k, depth_v_k_player, FW, GOAL_D, GOAL_H, GOAL_NET_H, HALF_MOUTH, in_box_fn, L,
     POST_T, s2w, screen_x_of, V_BOT, V_GC, V_MAX_P, V_MID, V_MIN_P, V_TOP, w2s,
 )
 from i18n import tr
-from match_config import (AIR_MIN_Z, BALL_GRAVITY, BLOCK_CHANCE, BOX_EXIT_SPEED, CARRY_TOL_T, CARRY_TOL_V, DRIBBLE_OFF, FAST_BALL_SPEED,
+from match_config import (AIR_MIN_Z, BALL_GRAVITY, BLOCK_CHANCE, BOX_EXIT_SPEED, CARRY_TOL_T, CARRY_TOL_V, DRIBBLE_ARC_MAX, DRIBBLE_ARC_RATE, DRIBBLE_BOB, DRIBBLE_CAPTURE_T,
+                          DRIBBLE_FATIGUE_K, DRIBBLE_MIN_DIST, DRIBBLE_RUN_DIST, DRIBBLE_SKILL_RANGE, DRIBBLE_TUCK, DRIBBLE_TURN_ANGLE, FAST_BALL_SPEED,
                           GOAL_NET_PULL, GOAL_ROUTE_MARGIN, INJURED_SPEED_K, KEEPER_CATCH_HEIGHT, KEEPER_CATCH_RADIUS, KEEPER_CORNER_K, KEEPER_FAR_FULL,
                           KEEPER_FAR_START, KEEPER_FREEKICK_READ, KEEPER_READ_BONUS, KEEPER_REACH_K, KEEPER_SAVE_BASE, KEEPER_READ_SKILL_RANGE,
                           KEEPER_SAVE_MAX, KEEPER_SAVE_MIN, KEEPER_SPEED_K, PLAYER_CATCH_HEIGHT, PLAYER_CATCH_RADIUS, PENALTY_READ_BASE, PENALTY_READ_SKILL,
@@ -246,15 +248,46 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
             tx, tv = o.wx + self.att[o.team] * (1.6 if gk_dive else 1.2), o.wv
             k = 1.0
         else:
-            off = (DRIBBLE_OFF + 1.7 * math.sin(o.stride * 2.0944)) if sp > 8 else STANDING_BALL_OFFSET
-            tx, tv = o.wx + o.dx * off, o.wv + o.dv * off * 0.8
-            k = min(1.0, self.touch_rate(o) * h) # Skill: how tightly the ball follows the dribbler.
+            rate = self.touch_rate(o) # Skill / fatigue: how tightly the ball follows the dribbler.
+            k = min(1.0, rate * h)
+            if b.own_t < DRIBBLE_CAPTURE_T: # A ball just won settles at the feet instead of being sucked in.
+                k *= 0.55 + 0.45 * b.own_t / DRIBBLE_CAPTURE_T
             if self.mode == "play" and self.lose_ball_on_turn(o, h): # Skill: a sharp turn can cost a loose touch.
                 b.owner = None
                 b.pass_active, b.intended, b.shot_team = False, None, None
                 b.vx, b.vv, b.vz = o.vx * 1.25 + o.dx * 14.0, o.vv * 1.25 + o.dv * 14.0, 0.0
                 o.cool = 0.35
                 return
+            # The ball travels ON AN ARC round the feet (ellipse: depth is foreshortened by 0.8) towards the running direction, and is tucked
+            # under the body while a change of direction is coming or in progress. Distance: Skill, fatigue and speed.
+            if sp > 9.0:
+                fx, fy = unit(o.vx, o.vv)
+            else:
+                fx, fy = unit(o.dx, o.dv)
+            rx, rw = b.wx - o.wx, (b.wv - o.wv) / 0.8
+            r = math.hypot(rx, rw)
+            th_t = math.atan2(fy, fx)
+            th = math.atan2(rw, rx) if r > 0.3 else th_t
+            dth = (th_t - th + math.pi) % (2.0 * math.pi) - math.pi
+            turn = clamp(abs(dth) / DRIBBLE_TURN_ANGLE, 0.0, 1.0)
+            want = getattr(o, "want", None) # Where the player WANTS to go: ahead of his real velocity, so the ball is tucked before the turn.
+            if sp > 8.0 and want is not None and math.hypot(want[0], want[1]) > 9.0:
+                wx_, wy_ = unit(want[0], want[1])
+                fdx, fdy = unit(o.dx, o.dv)
+                turn = max(turn, clamp(math.acos(clamp(wx_ * fdx + wy_ * fdy, -1.0, 1.0)) / DRIBBLE_TURN_ANGLE, 0.0, 1.0))
+            run = clamp(sp / PLAYER_SPEED, 0.0, 1.0)
+            dist = STANDING_BALL_OFFSET + (DRIBBLE_RUN_DIST - STANDING_BALL_OFFSET) * run
+            dist *= DRIBBLE_SKILL_RANGE[0] + (DRIBBLE_SKILL_RANGE[1] - DRIBBLE_SKILL_RANGE[0]) * norm(self.pstats(o)[1])
+            dist *= 1.0 + DRIBBLE_FATIGUE_K * self.tired(o)
+            dist *= 1.0 - DRIBBLE_TUCK * turn
+            if sp > 8.0:
+                dist += DRIBBLE_BOB * math.sin(o.stride * 2.0944) * (1.0 - turn)
+            along = max(0.0, o.vx * fx + o.vv * fy)
+            off = max(DRIBBLE_MIN_DIST, dist) + along * (1.0 - k) / max(rate, 1.0) # Compensates the lag of the follow, so the distance does not depend on speed.
+            th += clamp(dth * min(1.0, DRIBBLE_ARC_RATE * h), -DRIBBLE_ARC_MAX * h, DRIBBLE_ARC_MAX * h)
+            r += (off - r) * k
+            tx, tv = o.wx + math.cos(th) * r, o.wv + math.sin(th) * r * 0.8
+            k = 1.0
         b.wx += (tx - b.wx) * k
         b.wv += (tv - b.wv) * k
         b.vx, b.vv, b.vz = o.vx, o.vv, 0.0
@@ -494,10 +527,7 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
             ad = self.att[rs["team"]]
             own_gx = 0.0 if ad > 0 else L
             if in_box_fn(p.wx, p.wv, own_gx):
-                edge = own_gx + ad * (BOX_D + 0.5)
-                step = min(abs(edge - p.wx), BOX_EXIT_SPEED * dt) # Walk out at a finite speed: no jump to the edge.
-                p.wx += math.copysign(step, edge - p.wx)
-                p.vx = ad * BOX_EXIT_SPEED
+                self.box_exit_step(p, own_gx, ad, dt)
         px, gy = w2s(p.wx, p.wv)
         lo, hi = 6.5, FW - 6.5
         for qx, qv in taker_pts:
@@ -507,6 +537,20 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
             px = clamp(px, lo, hi)
             p.wx = s2w(px, gy)[0]
         p.lx, p.lv = p.wx, p.wv
+
+    def box_exit_step(self, p, own_gx, ad, dt): # Walk an opponent out of the protected penalty area at a finite speed (no jump to the edge). Standing behind the net he first goes sideways round the post: pushing straight through the goal pinned him against the net for the whole restart.
+        v0, v1 = V_GC - HALF_MOUTH, V_GC + HALF_MOUTH
+        m = GOAL_ROUTE_MARGIN
+        if -ad * (p.wx - own_gx) >= GOAL_D - 0.5 and v0 - m < p.wv < v1 + m: # Behind the back of the net, in line with the mouth.
+            tv = (v0 - m - 0.5) if p.wv < V_GC else (v1 + m + 0.5)
+            step = min(abs(tv - p.wv), BOX_EXIT_SPEED * dt)
+            p.wv += math.copysign(step, tv - p.wv)
+            p.vx, p.vv = 0.0, math.copysign(BOX_EXIT_SPEED, tv - p.wv)
+            return
+        edge = own_gx + ad * (BOX_D + 0.5)
+        step = min(abs(edge - p.wx), BOX_EXIT_SPEED * dt)
+        p.wx += math.copysign(step, edge - p.wx)
+        p.vx = ad * BOX_EXIT_SPEED
 
     def taker_points(self, p, rs): # Ball and walking target of a restart taker (empty for everybody else).
         if rs is None or rs.get("taker") is not p or rs.get("kind") == "throw":
@@ -568,7 +612,7 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
         if p.state == "leaving":
             tx, tv = self.gate_point(p, V_MAX_P)
         routed = False
-        if p.role != "GK": # Never push against the posts or the back of the net: walk around the goal.
+        if True: # Never push against the posts or the back of the net: walk around the goal (the goalkeeper too: after a ball out he may be behind the net).
             wp = self.goal_route(p, tx, tv)
             if wp is not None:
                 tx, tv, routed = wp[0], wp[1], True
@@ -710,6 +754,7 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
             self.post_move(p)
             return
         dvx, dvv = self.desired_velocity(p)
+        p.want = (dvx, dvv) # Read by dribble(): the ball is tucked under the legs before the player turns.
         if p.ctrl and p.kvec is None:
             k = min(1.0, 22.0 * dt)
         else:

@@ -4,15 +4,16 @@ import time
 
 from ball_model import step_ball_physics
 from game_utils import clamp, unit
-from geometry import (BOX_D, BOX_V0, BOX_V1, GOAL_H, HALF_MOUTH, L, PITCH_W, POST_T, depth_k_player, seg_dist, V_BOT, V_GC,
+from geometry import (depth_slow, BOX_D, BOX_V0, BOX_V1, GOAL_H, HALF_MOUTH, L, PITCH_W, POST_T, depth_k_player, seg_dist, V_BOT, V_GC,
                       V_TOP)
 from i18n import tr
 from match_config import (AERIAL_BACK_MAX, AERIAL_CLEAR_DIST, AERIAL_EDGE, BICYCLE_MIN_Z, DIVE_HEADER_MAX,
                           DIVE_HEADER_MIN, DIVE_HEADER_REACH, FWD_GOAL_MARGIN, FWD_LEAD_MAX, FWD_LEAD_MIN,
                           FWD_RUN_BASE, FWD_RUN_SKILL, FWD_SIDE, GK_DRIBBLE_CHALLENGE_CHANCE,
                           GK_DRIBBLE_CHALLENGE_DISTANCE, GK_DRIBBLE_CHALLENGE_RADIUS, GK_DRIBBLE_RETRY_SECS,
-                          IDLE_AI, BALL_GRAVITY, KEEPER_CATCH_HEIGHT, LEASH_U, LEASH_W, LONG_PASS_BIAS, LONG_PASS_FROM,
+                          IDLE_AI, BALL_GRAVITY, KEEPER_CATCH_HEIGHT, LEASH_U, LEASH_W, LONG_PASS_BASE, LONG_PASS_BIAS, LONG_PASS_FROM,
                           LONG_PASS_FULL, LONG_SHOT_FROM, LONG_SHOT_PROB, LONG_SHOT_TO, MARK_DIST, MARK_MOVE_THRESHOLD,
+                          COVER_DIST, MARK_AGON_RANGE, MARK_BALL_SIDE, MARK_BOX_DEPTH, MARK_SKILL_RANGE, MARK_THREAT_R, MAX_MARK_BOX,
                           MARK_R, MARK_STICKY_MARGIN, MAX_MARK, PLAYER_CATCH_RADIUS, ROLE_ORDER, SAVE_HORIZON, SAVE_MAX_HEIGHT,
                           SAVE_MAX_RUN, SAVE_REACTION, SAVE_SLACK, SELECT_LOOKAHEAD)
 from stats_system import norm
@@ -166,20 +167,30 @@ class AIMixin: # AI decisions for player selection, tactics, goalkeepers, restar
             if p.dec > 0 and m != "play":
                 p.dec -= dt
 
-    def mark_pos(self, p, o): # Calculate a marking position around the assigned opponent.
+    def mark_dist(self, p): # How far from his man a defender stands: tighter for an aggressive team (agonism bar) and for a skilled player (Skill).
+        k = self.agon_mul(p.team, MARK_AGON_RANGE[0], MARK_AGON_RANGE[1])
+        k *= MARK_SKILL_RANGE[0] + (MARK_SKILL_RANGE[1] - MARK_SKILL_RANGE[0]) * norm(self.pstats(p)[1])
+        return clamp(MARK_DIST * k, 4.0, 15.0)
+
+    def mark_pos(self, p, o): # Calculate a marking position around the assigned opponent: goal side, and ball side while he is a possible receiver.
+        b = self.ball
         target_id = id(o)
         last_id = getattr(p, "_mark_target_id", None)
         anchor = getattr(p, "_mark_target_anchor", None)
         held_pos = getattr(p, "_mark_target_pos", None)
         if last_id == target_id and anchor is not None and held_pos is not None:
-            if math.hypot(o.wx - anchor[0], o.wv - anchor[1]) < MARK_MOVE_THRESHOLD:
+            if math.hypot(o.wx - anchor[0], o.wv - anchor[1]) < MARK_MOVE_THRESHOLD and math.hypot(b.wx - anchor[2], b.wv - anchor[3]) < 8.0:
                 return held_pos
 
         own_goal_x = 0.0 if self.att[p.team] > 0 else L
         ux, uv = unit(own_goal_x - o.wx, V_GC - o.wv)
-        target_pos = (o.wx + ux * MARK_DIST, o.wv + uv * MARK_DIST)
+        if math.hypot(b.wx - o.wx, b.wv - o.wv) < MARK_R * 1.3: # Possible receiver: stand between him and the ball as well as between him and the goal.
+            bx, bv = unit(b.wx - o.wx, b.wv - o.wv)
+            ux, uv = unit(ux * (1.0 - MARK_BALL_SIDE) + bx * MARK_BALL_SIDE, uv * (1.0 - MARK_BALL_SIDE) + bv * MARK_BALL_SIDE)
+        md = self.mark_dist(p)
+        target_pos = (o.wx + ux * md, o.wv + uv * md)
         p._mark_target_id = target_id
-        p._mark_target_anchor = (o.wx, o.wv)
+        p._mark_target_anchor = (o.wx, o.wv, b.wx, b.wv)
         p._mark_target_pos = target_pos
         return target_pos
 
@@ -343,11 +354,15 @@ class AIMixin: # AI decisions for player selection, tactics, goalkeepers, restar
                         pool.remove(sc[1])
             if rs is not None:
                 continue
+            ogx = 0.0 if self.att[team] > 0 else L # Goal this team defends.
+            deep = abs(px - ogx) < MARK_BOX_DEPTH * L # Ball near our goal: more attackers to watch.
+            mr = MARK_R * self.agon_mul(team, 0.8, 1.25) # An aggressive team picks up its men farther away.
             targets = [o for o in self.opponents(team) if o.role != "GK" and o is not own
                        and id(o) not in preserved_targets
-                       and math.hypot(o.wx - px, o.wv - pv) <= MARK_R]
-            targets.sort(key=lambda o: math.hypot(o.wx - px, o.wv - pv))
-            for o in targets[:MAX_MARK]:
+                       and (math.hypot(o.wx - px, o.wv - pv) <= mr
+                            or (deep and math.hypot(o.wx - ogx, o.wv - V_GC) <= MARK_THREAT_R * L))] # Attackers near our goal count even far from the ball.
+            targets.sort(key=lambda o: 0.6 * math.hypot(o.wx - px, o.wv - pv) + 0.4 * math.hypot(o.wx - ogx, o.wv - V_GC)) # Most dangerous first: close to the ball AND to our goal.
+            for o in targets[:(MAX_MARK_BOX if deep else MAX_MARK)]:
                 best = None
                 for p in pool:
                     c = math.hypot(p.wx - o.wx, p.wv - o.wv) + (0.0 if self.in_zone(p, o.wx, o.wv, 0.10, 0.12) else 70.0)
@@ -429,7 +444,8 @@ class AIMixin: # AI decisions for player selection, tactics, goalkeepers, restar
                     self.start_tackle(p, ux, uv, "slide")
         elif tag == "cover":
             ux, uv = unit(ogx - own.wx, V_GC - own.wv)
-            p.tx, p.tv = own.wx + ux * 26.0, own.wv + uv * 26.0
+            cd = COVER_DIST * self.agon_mul(p.team, 1.25, 0.8) # A cautious team covers deeper, an aggressive one stays close.
+            p.tx, p.tv = own.wx + ux * cd, own.wv + uv * cd
         elif tag == "mark" and p.mark is not None:
             p.tx, p.tv = self.mark_pos(p, p.mark)
         else:
@@ -623,7 +639,7 @@ class AIMixin: # AI decisions for player selection, tactics, goalkeepers, restar
                 continue
             score = (qx - p.wx) * d * 0.5 + min(nq, 40) * 0.7 + min(lane, 30) * 0.4 - dist * 0.1 + random.uniform(0, 8)
             if dist > LONG_PASS_FROM: # Skill: a skilled player trusts the long ball, a low-skilled one prefers short passes.
-                score += LONG_PASS_BIAS * (1.0 - 2.0 * self.long_k(p)) * min(1.0, (dist - LONG_PASS_FROM) / (LONG_PASS_FULL - LONG_PASS_FROM))
+                score += LONG_PASS_BIAS * (LONG_PASS_BASE + (1.0 - LONG_PASS_BASE) * (1.0 - 2.0 * self.long_k(p))) * min(1.0, (dist - LONG_PASS_FROM) / (LONG_PASS_FULL - LONG_PASS_FROM))
             if q.role == "GK":
                 score -= 30
             if aim is not None:
@@ -641,14 +657,52 @@ class AIMixin: # AI decisions for player selection, tactics, goalkeepers, restar
         p.tx = p.tv = None
         return self.start_kick(p, dx, dv, power, lift, "pass", target=q, err=(1 - p.skill) * 0.07)
 
+    def shot_height(self): # Height at which an AI shot should cross the goal line: mostly low and medium, only rarely just under the bar.
+        r = random.random()
+        if r < 0.50:
+            return random.uniform(0.8, 3.2)
+        if r < 0.85:
+            return random.uniform(3.2, 5.6)
+        return random.uniform(5.6, GOAL_H - 1.6)
+
+    @staticmethod
+    def fly_to_line(x, v, z, vx, vv, vz, ds, goalx, d): # Fly the ball with the real ball model up to the goal line: returns (depth, height) where it crosses.
+        h = 1.0 / 60.0
+        for _ in range(160):
+            x, v, z, vx, vv, vz = step_ball_physics(x, v, z, vx, vv, vz, h, ds)
+            if (x - goalx) * d >= 0.0:
+                break
+        return v, z
+
+    def shot_solution(self, p, goalx, tv, power, z_t): # (dx, dv, lift) that bring the ball to (depth tv, height z_t) on the goal line. The old closed-form lift ignored drag and perspective: long shots arrived far too high (up to the bar), so nearly every goal was a top corner.
+        b = self.ball
+        d = 1.0 if goalx > p.wx else -1.0
+        eff = min(power, self.power_cap(p)) * self.kick_k(p) # What try_strike will really use.
+        aim_v, lift = tv, 0.0
+        for _ in range(2):
+            dx, dv = unit(goalx - p.wx, aim_v - p.wv)
+            ds = depth_slow(dx, dv)
+            vx, vv = dx * eff * ds, dv * eff * ds
+            lo, hi = 0.0, 140.0
+            for _i in range(8):
+                lift = (lo + hi) * 0.5
+                if self.fly_to_line(b.wx, b.wv, max(b.z, 0.5), vx, vv, lift, ds, goalx, d)[1] > z_t:
+                    hi = lift
+                else:
+                    lo = lift
+            lift = (lo + hi) * 0.5
+            vc, _z = self.fly_to_line(b.wx, b.wv, max(b.z, 0.5), vx, vv, lift, ds, goalx, d)
+            aim_v = clamp(aim_v + tv - vc, V_TOP + 1.0, V_BOT - 1.0) # The perspective bends the flight sideways: correct the aim.
+        dx, dv = unit(goalx - p.wx, aim_v - p.wv)
+        return dx, dv, lift
+
     def ai_shoot(self, p): # Choose and execute an AI-controlled shot.
         d = self.att[p.team]
         goalx = L if d > 0 else 0.0
         tv = V_GC + random.uniform(-0.85, 0.85) * HALF_MOUTH
-        dx, dv = unit(goalx - p.wx, tv - p.wv)
         dist = math.hypot(goalx - p.wx, tv - p.wv)
         power = random.uniform(225, 285) if dist < LONG_SHOT_FROM else random.uniform(260, 305)
-        lift = self.lob_lift(dist, power, random.uniform(2.0, 8.0))
+        dx, dv, lift = self.shot_solution(p, goalx, tv, power, self.shot_height())
         p.tx = p.tv = None
         far = 1.0 + max(0.0, dist - 100.0) / 100.0 # Long shots are less accurate.
         return self.start_kick(p, dx, dv, power, lift, "shot", err=(1.05 - p.skill) * 0.10 * far)

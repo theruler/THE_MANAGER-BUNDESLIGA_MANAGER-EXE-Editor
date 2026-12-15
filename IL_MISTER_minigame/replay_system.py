@@ -23,7 +23,6 @@ TORE_FPS = int(round(ANIM_HZ)) # Replay frame rate = animation tick: each export
 TORE_SAVE_MISS = True # With every goal replay also save the "missed goal" twin (same number, extension .V; the goal one is .T).
 TORE_EV_GOAL, TORE_EV_MISSED = 0, 3 # Sound slots of the TORE header: 0 = snd.goal, 1 = snd.whistle, 2 = snd.disapproval, 3 = snd.missed (value = frame number).
 MISS_MARGIN = 5 # Rows between the goal opening and the ball when the shot is moved wide of the post.
-MISS_RAMP_SECS = 0.4 # The ball drifts towards the wide target over this long before reaching the goal line.
 MISS_FRICTION = 0.88 # Per-frame slow-down of the ball once it has gone past the goal line outside the posts.
 BALL_GRAVITY = 0.9 # Fall acceleration (px per frame squared at 20 fps) of the ball when it is settled onto the ground.
 BALL_BOUNCE = 0.5 # Share of the vertical speed kept at each bounce.
@@ -67,7 +66,7 @@ def tore_normalize(snap): # Normalize a game snapshot into the coordinate and re
         return int(round(clamp(y, 0, MAX_Y)))
     recs = [[px(sx), py(sy), sid] for sx, sy, sid, _vis in pl]
     recs.append([px(rf[0]), py(rf[1]), rf[2]])
-    bpx, bgy, bz, bsid = bl
+    bpx, bgy, bz, bsid = bl # Keep the renderer-compatible four-value ball record.
     bx = int(round(clamp(bpx - FIELD_X0, 2, ORIG_FW - 2)))
     by = py(bgy)
     z = max(0.0, bz)
@@ -112,17 +111,77 @@ def tore_pack(frames, events=None, author=""): # Encode replay frames and event 
     return bytes(out)
 
 
-def tore_make_miss(norm, c, fps): # Turn the goal at frame c into a miss: the ball drifts wide of the nearer post and leaves outside the goal instead of staying in the net.
+def tore_find_shot_frame(snaps, idx, norm, goal_frame): # Find the last actual shot contact before the ball reaches the goal line.
+    shot_events = []
+    release_events = []
+
+    # If recording begins after the contact, the first available frame is already
+    # the earliest possible point at which the miss correction can begin.
+    if goal_frame >= 0 and idx:
+        first_snap = snaps[idx[0]]
+        if len(first_snap) > 5 and bool(first_snap[5]):
+            shot_events.append(0)
+
+    for k in range(1, goal_frame + 1):
+        previous_snap = snaps[idx[k - 1]]
+        current_snap = snaps[idx[k]]
+
+        # try_strike() sets shot_team and resets ball.age at the actual foot-to-ball contact.
+        # This is more reliable than ball coordinates: while dribbling, the ball follows
+        # the player at a small offset and can appear to move before the shot.
+        if len(current_snap) > 5 and bool(current_snap[5]):
+            was_shot = len(previous_snap) > 5 and bool(previous_snap[5])
+            age_reset = False
+            if was_shot and len(previous_snap) > 6 and len(current_snap) > 6:
+                try:
+                    age_reset = float(current_snap[6]) + 0.01 < float(previous_snap[6])
+                except (TypeError, ValueError):
+                    age_reset = False
+            if not was_shot or age_reset:
+                shot_events.append(k)
+
+        # Fallback for goals not tagged as shots (e.g. unusual carried/deflected goals).
+        if len(previous_snap) > 4 and len(current_snap) > 4:
+            if not bool(previous_snap[4]) and bool(current_snap[4]): # Owned -> free.
+                release_events.append(k)
+
+    if shot_events:
+        return shot_events[-1] # Use the most recent actual shot contact toward goal.
+
+    if release_events:
+        release = release_events[-1] # Never use an earlier loose-ball episode if possession was regained.
+        for k in range(release, goal_frame + 1):
+            bx, by, z = norm[k][1]
+            pbx, pby, pz = norm[k - 1][1] if k > 0 else (bx, by, z)
+            if math.hypot(bx - pbx, by - pby) >= 0.5 or abs(z - pz) >= 0.5:
+                return k
+        return release
+
+    # Last-resort fallback when this snapshot predates the shot/ownership metadata.
+    for k in range(goal_frame, 0, -1):
+        bx, by, z = norm[k][1]
+        pbx, pby, pz = norm[k - 1][1]
+        if math.hypot(bx - pbx, by - pby) >= 0.5 or abs(z - pz) >= 0.5:
+            return k
+    return goal_frame
+
+
+def tore_make_miss(norm, c, shot_i): # Turn a goal into a miss, starting the lateral correction only after the ball is struck.
     n = len(norm)
     bx_c, by_c, _z = norm[c][1]
     y_t = clamp((GOAL_Y0 - MISS_MARGIN) if by_c < (GOAL_Y0 + GOAL_Y1) / 2.0 else (GOAL_Y1 + MISS_MARGIN), 0, MAX_Y)
-    ramp = max(3, int(round(MISS_RAMP_SECS * fps)))
-    pos = []
-    for k in range(c + 1):
-        t = clamp((k - (c - ramp)) / float(ramp), 0.0, 1.0)
-        w = t * t * (3.0 - 2.0 * t) # Smoothstep: no sudden jump of the ball.
-        bx, by, _z = norm[k][1]
-        pos.append([bx, by + w * (y_t - by_c)])
+    shot_i = max(0, min(c, int(shot_i)))
+    pos = [[float(bx), float(by)] for _recs, (bx, by, _z) in norm]
+
+    if shot_i < c:
+        correction = y_t - by_c
+        duration = float(c - shot_i)
+        for k in range(shot_i + 1, c + 1): # Spread the miss over exactly the frames available after contact.
+            bx, by, _z = norm[k][1]
+            pos[k] = [float(bx), by + correction * ((k - shot_i) / duration)]
+    else:
+        pos[c][1] = float(y_t) # No flight frames remain: keep every earlier frame untouched.
+
     out = 1.0 if bx_c >= ORIG_FW / 2.0 else -1.0 # Towards the goal line the ball was heading to.
     px, py = pos[c]
     vx, vy = (px - pos[c - 1][0], py - pos[c - 1][1]) if c > 0 else (0.0, 0.0)
@@ -130,7 +189,8 @@ def tore_make_miss(norm, c, fps): # Turn the goal at frame c into a miss: the ba
     for k in range(c + 1, n):
         px, py = px + vx, py + vy
         vx, vy = vx * MISS_FRICTION, vy * MISS_FRICTION
-        pos.append([clamp(px, 2, ORIG_FW - 2), clamp(py, 0, MAX_Y)])
+        pos[k] = [clamp(px, 2, ORIG_FW - 2), clamp(py, 0, MAX_Y)]
+
     for k, (recs, (_bx, _by, z)) in enumerate(norm):
         bx, by = int(round(pos[k][0])), int(round(pos[k][1]))
         recs[-4][0], recs[-4][1] = bx, by + 4 # Ball shadow.
@@ -190,14 +250,18 @@ def tore_build(snaps, author="", fps_src=60, fps=None, goal_i=None, miss=False):
             break
     start = max(0, first - int(round(TORE_LEAD_SECS * fps)))
     start = max(start, len(idx) - TORE_MAX_FRAMES)
-    norm = norm[start:]
     events = [None] * 4
     if goal_i is not None and norm:
         gp = next((p for p, i in enumerate(idx) if i >= goal_i), len(idx) - 1)
+        shot = tore_find_shot_frame(snaps, idx, norm, gp) if miss else None
         c = max(0, min(len(norm) - 1, gp - start))
         events[TORE_EV_MISSED if miss else TORE_EV_GOAL] = c # Sound tag on the frame where the ball reaches the goal line.
+        norm = norm[start:]
         if miss:
-            norm = tore_make_miss(norm, c, fps)
+            shot_i = max(0, min(c, shot - start))
+            norm = tore_make_miss(norm, c, shot_i)
+    else:
+        norm = norm[start:]
     norm = tore_settle_ball(norm, fps)
     frames, cam, spin = [], None, 0
     prev_ball = None
@@ -212,11 +276,16 @@ def tore_build(snaps, author="", fps_src=60, fps=None, goal_i=None, miss=False):
         if cam is None:
             cam = [int(round(tgt[0])), int(round(tgt[1]))]
         else:
+            scroll_max = (ORIG_SCROLL_MAX_X, ORIG_SCROLL_MAX_Y)
             for a in (0, 1):
                 d = tgt[a] - cam[a]
-                if abs(d) > TORE_CAM_DEAD[a]:
-                    mv = max(1, min(TORE_CAM_STEP[a], int(round((abs(d) - TORE_CAM_DEAD[a]) * TORE_CAM_GAIN)))) # Fewest pixels that keep up: 1 px per frame for a slow pan, more only when the ball runs away.
+                at_scroll_edge = tgt[a] <= TORE_CAM_DEAD[a] or tgt[a] >= scroll_max[a] - TORE_CAM_DEAD[a]
+                dead = 0 if at_scroll_edge else TORE_CAM_DEAD[a]
+                if abs(d) > dead:
+                    excess = abs(d) if at_scroll_edge else abs(d) - dead
+                    mv = max(1, min(TORE_CAM_STEP[a], int(round(excess * TORE_CAM_GAIN)))) # Near a scroll limit, remove the dead zone so the camera can reach the exact target.
                     cam[a] += mv if d > 0 else -mv
+                    cam[a] = int(clamp(cam[a], 0, scroll_max[a]))
         frames.append((cam[0], cam[1], [recs[j] for j in tore_order(recs)]))
     return tore_pack(frames, events, author)
 
@@ -312,4 +381,5 @@ class ReplayMixin: # TORE replay capture, serialization, playback, and saving.
         return (tuple((p.sx, p.sy - p.lift, p.sid, p.state != "out") for p in self.players),
                 (r.sx, r.sy, r.sid, r.card),
                 (bpx, bgy, b.z, BALL_ROT[int(b.spin / 3.0) % len(BALL_ROT)]),
-                tuple(f.screen() for f in self.flags))
+                tuple(f.screen() for f in self.flags),
+                b.owner is None, b.shot_team is not None, b.age) # Keep shot/ownership metadata outside the renderer's four-value ball record.

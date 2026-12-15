@@ -13,7 +13,7 @@ from geometry import (
     V_TOP, w2s,
 )
 from i18n import tr
-from match_config import (FOOT_PX, GK_ADVANCE_U, GK_DEF_LINE_U, GK_MARK_GOALSIDE, GK_TARGET_DIST, GK_THREAT_U,
+from match_config import (FOOT_PX, GK_ADVANCE_U, GK_DEF_LINE_U, GK_MARK_GOALSIDE, GK_TARGET_DIST, GK_THREAT_U, SETPIECE_MARK_K,
                           KICKOFF_WALK_MAX, RESTART_JIT_U, RESTART_JIT_W, RESTART_MIN_GAP, RESTART_RELAX_ITERS,
                           RESTART_SHIFT_V, RESTART_SHIFT_X, RESTART_SPREAD_W, STANDING_BALL_OFFSET, TEAM_NAMES, THROW_PX)
 
@@ -334,7 +334,7 @@ class RestartMixin: # Restart setup, taker placement, AI takers and resume logic
             rs["pin_taker"] = True
             # Keep the reached longitudinal position and align only the feet to the target depth.
             rs["pin_pos"] = (tk.wx, tk.wv)
-        minw = dict(kickoff=1.3, throw=0.8, goalkick=0.8, corner=1.5, free=1.0, penalty=1.8)[rs["kind"]]
+        minw = dict(kickoff=1.3, throw=0.8, goalkick=0.8, corner=1.8, free=1.9, penalty=2.4)[rs["kind"]]
         box_free = True
         manual_box_block = False
         if self.restart_box_gx(rs) is not None: # Goal kick, or free kick inside the taker's own area.
@@ -377,7 +377,7 @@ class RestartMixin: # Restart setup, taker placement, AI takers and resume logic
             return
         if rs["ready"] and not tk.busy():
             idle_limit = 1.2 if rs["kind"] == "goalkick" else 4.0
-            if rs["t"] - rs["ready_t"] > 0.30 and (not tk.ctrl or self.idle_t > idle_limit):
+            if rs["t"] - rs["ready_t"] > 0.55 and (not tk.ctrl or self.idle_t > idle_limit):
                 self.ai_take_restart(tk, rs)
         elif rs["t"] > (KICKOFF_WALK_MAX + 10.0 if rs.get("walk") else 14.0) and not tk.busy() and not manual_box_block:
             self.ai_take_restart(tk, rs)
@@ -411,6 +411,9 @@ class RestartMixin: # Restart setup, taker placement, AI takers and resume logic
                 hx, hv = agx - ad * (8 + (p.idx % 4) * 7), V_GC + ((p.idx % 5) - 2) * HALF_MOUTH * 0.55
             elif not poss and p.role in ("DEF", "MID"):
                 hx, hv = agx - ad * (5 + (p.idx % 4) * 6), V_GC + (((p.idx + 2) % 5) - 2) * HALF_MOUTH * 0.55
+                mk = self.setpiece_mark(rs, p, agx, ad) # Man-marking: every defender picks up an attacker who is going into the box.
+                if mk is not None:
+                    hx, hv = mk
         elif kind == "penalty":
             hx, hv = agx - ad * (BOX_D + 16 + (p.idx % 3) * 6), V_GC + ((p.idx % 7) - 3) * 10
         elif kind == "free" and not poss and p.role != "GK" and own_box_gx is None:
@@ -428,6 +431,10 @@ class RestartMixin: # Restart setup, taker placement, AI takers and resume logic
                 hx, hv = x + ux * wd - uv * k * 5.0, v + uv * wd + ux * k * 5.0
                 p.tx, p.tv = clamp(hx, 6.0, L - 6.0), clamp(hv, V_MIN_P, V_MAX_P)
                 return
+            if near_goal and p.role in ("DEF", "MID"): # Not in the wall: mark an attacker.
+                mk = self.setpiece_mark(rs, p, agx, ad)
+                if mk is not None:
+                    hx, hv = mk
         elif kind == "free" and poss and near_goal and p.role in ("MID", "FWD"):
             hx, hv = agx - ad * (14 + (p.idx % 4) * 8), V_GC + ((p.idx % 5) - 2) * HALF_MOUTH * 0.6
         if kind == "goalkick" and poss:
@@ -459,6 +466,35 @@ class RestartMixin: # Restart setup, taker placement, AI takers and resume logic
             if abs(hx - ogx) < edge and BOX_V0 - 6.0 <= hv <= BOX_V1 + 6.0:
                 hx = ogx + ad * edge
         p.tx, p.tv = clamp(hx, 6.0, L - 6.0), clamp(hv, V_MIN_P, V_MAX_P)
+
+    def setpiece_spot(self, q, kind, agx, ad): # Where an attacker waits for a corner / free kick near goal (same formula ai_restart gives him).
+        if kind == "corner":
+            return agx - ad * (8 + (q.idx % 4) * 7), V_GC + ((q.idx % 5) - 2) * HALF_MOUTH * 0.55
+        return agx - ad * (14 + (q.idx % 4) * 8), V_GC + ((q.idx % 5) - 2) * HALF_MOUTH * 0.6
+
+    def setpiece_mark(self, rs, p, agx, ad): # Marking spot of defender p at a corner / free kick near goal, or None when he has no man. Pairs are made once per restart: the most dangerous attacker (closest to goal) gets the nearest defender.
+        kind = rs["kind"]
+        marks = rs.get("sp_marks")
+        if marks is None:
+            marks = rs["sp_marks"] = {}
+            atk = [q for q in self.team_p[rs["team"]] if q.role in ("MID", "FWD") and q is not rs["taker"] and q.state not in ("out", "leaving")]
+            wall = set(rs.get("wall") or ())
+            dfs = [q for q in self.team_p[1 - rs["team"]] if q.role in ("DEF", "MID") and q.state not in ("out", "leaving") and id(q) not in wall]
+            spots = sorted((self.setpiece_spot(q, kind, agx, ad) for q in atk), key=lambda s: math.hypot(agx - s[0], V_GC - s[1]))
+            for sx, sv in spots:
+                if not dfs:
+                    break
+                d = min(dfs, key=lambda q: math.hypot(q.wx - sx, q.wv - sv))
+                dfs.remove(d)
+                marks[id(d)] = (sx, sv)
+        sp = marks.get(id(p))
+        if sp is None:
+            return None
+        gx, gv = unit(agx - sp[0], V_GC - sp[1])
+        bx, bv = unit(rs["pos"][0] - sp[0], rs["pos"][1] - sp[1])
+        ux, uv = unit(gx * 0.8 + bx * 0.2, gv * 0.8 + bv * 0.2) # Goal side, slightly towards the ball.
+        md = self.mark_dist(p) * SETPIECE_MARK_K # Aggression (agonism bar) and Skill decide how tight.
+        return sp[0] + ux * md, sp[1] + uv * md
 
     def restart_shape(self, rs, p, poss): # Organic, ball-aware position of an outfield player; the whole team shape is built once per restart and cached.
         cache = rs.setdefault("shape", {})
