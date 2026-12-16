@@ -16,7 +16,8 @@ from match_config import (AIR_MIN_Z, BALL_GRAVITY, BLOCK_CHANCE, BOX_EXIT_SPEED,
                           KEEPER_SAVE_MAX, KEEPER_SAVE_MIN, KEEPER_SPEED_K, PLAYER_CATCH_HEIGHT, PLAYER_CATCH_RADIUS, PENALTY_READ_BASE, PENALTY_READ_SKILL,
                           PLAYER_INTERCEPT_RADIUS, PLAYER_SPEED, REACH_FIRST, REF_NEAR, STRIKE_REACH, TAKER_STALL_SECS,
                           TAKER_UNSTICK_K, TAKER_UNSTICK_SECS, TEAM_NAMES, STANDING_BALL_OFFSET, THROW_HOLD_Z, THROW_RELEASE_Z)
-from sprite_data import (ACT_SPEC, ANIM_HZ, CELE_SLIDE, KICK_LEAD, SLOWMO_KEYS, STOP_FLIP, action_sids, run_sid, run_stride_step,
+from match_config import AGON_SPRINT_RAMP
+from sprite_data import (ACT_SPEC, ANIM_HZ, CELE_SLIDE, DIVE_LIFT, DIVE_LIFT_JITTER, DIVE_LIFT_Z_REF, KICK_LEAD, SLOWMO_KEYS, STOP_FLIP, action_sids, run_sid, run_stride_step,
                          stand_sid, team_sprite_offset)
 
 PUSH_TICKS = 3 # Fast championship simulation only: engine steps the team-mates' push on a player is reused for.
@@ -621,7 +622,8 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
         if d < 1.2 and not routed:
             return 0.0, 0.0
         d = max(d, 1e-6)
-        s = spd if routed else spd * min(1.0, d / 9.0 + 0.15)
+        ramp = 9.0 if p.ctrl or self.mode != "play" else 9.0 * self.agon_mul(p.team, AGON_SPRINT_RAMP[0], AGON_SPRINT_RAMP[1]) # Aggressive AI: reaches top speed from closer (more sprints); cautious: eases in.
+        s = spd if routed else spd * min(1.0, d / ramp + 0.15)
         vx, vv = dx / d * s, dv / d * s
         if not p.ctrl and not unstick:
             if getattr(self, "champ_headless", False): # Fast championship simulation: the push of the team-mates is recomputed every PUSH_TICKS steps.
@@ -897,8 +899,10 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
             ph = clamp(a["t"] / max(0.01, len(a["seq"]) * a["fdur"]), 0.0, 1.0)
             p.lift = (7.0 if key == "header" else 4.0) * math.sin(math.pi * ph)
         elif key == "dive" and p.role == "GK":
-            ph = clamp(a["t"] / (len(a["seq"]) * a["fdur"] + 0.3), 0.0, 1.0)
-            p.lift = 6.0 * math.sin(math.pi * ph) ** 0.7
+            top = kw.get("lift_max", DIVE_LIFT[1]) # Per-dive peak height; the old fixed dive was 6.0 px.
+            air = (len(a["seq"]) * a["fdur"] + 0.3) * math.sqrt(top / DIVE_LIFT[1]) # Lower dive -> shorter flight (and fall).
+            ph = clamp(a["t"] / air, 0.0, 1.0)
+            p.lift = top * math.sin(math.pi * ph) ** 0.7
         if a["t"] >= a["dur"]:
             p.state, p.act = "free", None
             p.lift = 0.0
@@ -1207,7 +1211,10 @@ class PhysicsMixin: # Ball motion, player movement, collisions, and action execu
 
         dist = clamp(abs(vtarget - p.wv), 2.0, HALF_MOUTH * 2.2)
 
-        self.begin_action(p, "dive", "E" if b.wx > p.wx else "W", dv=1.0 if vtarget > p.wv else -1.0, speed=dist / 0.50)
+        zt = max(0.0, b.z + b.vz * 0.3 - 0.5 * BALL_GRAVITY * 0.09) if b.owner is None else 0.0 # Ball height around the dive contact: high ball -> high dive.
+        lo, hi = DIVE_LIFT
+        lift_max = clamp(lo + (hi - lo) * clamp(zt / DIVE_LIFT_Z_REF, 0.0, 1.0) + random.uniform(-DIVE_LIFT_JITTER, DIVE_LIFT_JITTER), lo, hi)
+        self.begin_action(p, "dive", "E" if b.wx > p.wx else "W", dv=1.0 if vtarget > p.wv else -1.0, speed=dist / 0.50, lift_max=lift_max)
         return True
 
     def start_throw(self, p, dx, dv, power, lift, target=None): # Start a player throw action with its target and launch parameters.

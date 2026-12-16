@@ -9,7 +9,7 @@ from geometry import (
 )
 from graphics_system import GOAL_Y0, GOAL_Y1
 from i18n import tr
-from sprite_data import ANIM_HZ, BALL_ROT
+from sprite_data import ANIM_HZ, BALL_ROT, DIVE_SHADOW_PREV
 
 
 REPLAY_MIN_FRAMES, REPLAY_MAX_FRAMES, REPLAY_FRAME_STEP = 20, 199, 10 # Replay length slider (OPTIONS) in TORE frames; 199 is the hard cap of the original player.
@@ -382,4 +382,5 @@ class ReplayMixin: # TORE replay capture, serialization, playback, and saving.
                 (r.sx, r.sy, r.sid, r.card),
                 (bpx, bgy, b.z, BALL_ROT[int(b.spin / 3.0) % len(BALL_ROT)]),
                 tuple(f.screen() for f in self.flags),
-                b.owner is None, b.shot_team is not None, b.age) # Keep shot/ownership metadata outside the renderer's four-value ball record.
+                b.owner is None, b.shot_team is not None, b.age, # Keep shot/ownership metadata outside the renderer's four-value ball record.
+                tuple((i, p.sy, p is b.owner) for i, p in enumerate(self.players) if p.state != "out" and p.sid in DIVE_SHADOW_PREV)) # [7] Render-only: (player index, ground sy, holds the ball) of airborne/fallen sprites that need the shadow; ignored by the TORE writer.

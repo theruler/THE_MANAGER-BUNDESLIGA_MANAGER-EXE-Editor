@@ -14,7 +14,7 @@ from graphics_system import CELL_H, GOAL_Y1, HUD_H
 from i18n import ROLE_LETTER, ROLE_TAG, T, tr
 from match_config import (FLAG_R, KEEPER_CATCH_HEIGHT, KEEPER_CATCH_RADIUS, PLAYER_CATCH_RADIUS, REACH_FIRST,
                            ROLE_POOLS, TEAM_COL, TEAM_NAMES)
-from sprite_data import BALL_ROT
+from sprite_data import BALL_ROT, DIVE_SHADOW_PREV, SHADOW_SID, SHADOW_TWEAK
 from stats_system import ROLE_COL, stat_color
 
 
@@ -145,6 +145,11 @@ class RenderingMixin: # Shared rendering of the pitch, HUD, overlays, and reusab
         bpx, bgy, bz, bsid = bl
         items = [(sy, 2, "p", (sx, sy, sid)) for sx, sy, sid, vis in pl if vis]
         items += [(bgy, 0, "s", None), (bgy, 1, "b", None), (rf[1], 2, "r", rf)]
+        if len(snap) > 7: # Keeper dive / fall: shadow on the ground, sorted just before its sprite so the sprite always stays on top.
+            for i, gsy, held in snap[7]:
+                sx, sy, sid, vis = pl[i]
+                if vis and sid in DIVE_SHADOW_PREV:
+                    items.append((sy, 0, "ds", (sx, gsy, sid, held)))
         for goal_img in self.gfx.goals:
             items.append((GOAL_Y1, 3, "g", goal_img))
         items += [(fl[1] - FIELD_ROW0, 2, "f", fl) for fl in flags]
@@ -156,6 +161,13 @@ class RenderingMixin: # Shared rendering of the pitch, HUD, overlays, and reusab
                 fg.blit(self.gfx.sprite(p[2]), (int(round(p[0])) - 6, int(round(p[1])) + Y_OFFSET))
             elif kind == "r":
                 fg.blit(self.gfx.sprite(rf[2]), (int(round(rf[0])) - 6, int(round(rf[1])) + Y_OFFSET))
+            elif kind == "ds":
+                acx, abase = self.gfx.shadow_anchor(DIVE_SHADOW_PREV[p[2]]) # Base of the previous sprite (cell-local).
+                ky = int(round(p[1])) + Y_OFFSET + abase - 10 + SHADOW_TWEAK[1] # Blit y: the shadow line is row 10 of cell 148.
+                if p[3]: # Ball held: keeper shadow exactly 1 px from the ball shadow (same side as before), instead of 2.
+                    brow = max(int(round(bgy)) + 3 + Y_OFFSET, FIELD_ROW0 - 2 - self.gfx.shadow_top) + self.gfx.shadow_top
+                    ky = brow + (1 if ky + 10 > brow else -1) - 10
+                fg.blit(self.gfx.sprite(SHADOW_SID), (int(round(p[0])) - 6 + int(round(acx - 6.0)) + SHADOW_TWEAK[0], ky))
             elif kind == "s":
                 sy_ = max(int(round(bgy)) + 3 + Y_OFFSET, FIELD_ROW0 - 2 - self.gfx.shadow_top)
                 fg.blit(self.gfx.sprite(145), (int(round(bpx)) - 2, sy_))

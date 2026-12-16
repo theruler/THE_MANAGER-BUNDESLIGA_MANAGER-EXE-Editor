@@ -178,6 +178,7 @@ class Graphics: # VGA assets, field graphics, sprites, and crowd animation resou
         self.goals = ((gl, (GOAL_FRONT_X[0] + self.field_x0 - gl.get_width(), gy - gl.get_height())),
                       (gr, (GOAL_FRONT_X[1] + self.field_x0, gy - gr.get_height())))
         self.shadow_top = self.sprite(145).get_bounding_rect().top
+        self._shadow_anchor = {}
         self.crowd = self._build_crowd()
 
     def _load_pic(self, stem, transparent0, palette=None): # Load a required VGA file of the PIC folder as a surface.
@@ -254,10 +255,20 @@ class Graphics: # VGA assets, field graphics, sprites, and crowd animation resou
         if s is None:
             col, row = sid % SHEET_COLS, sid // SHEET_COLS
             x0, w = col * CELL_W, CELL_W
-            if sid >= 142:
+            if 142 <= sid <= 147: # Ball + ball shadow: 4 px wide. 148 (player shadow) keeps the full 12 px cell.
                 x0, w = x0 + 4, 4
             s = self._cache[sid] = self.sheet.subsurface(pygame.Rect(x0, row * CELL_H, w, CELL_H)).copy()
         return s
+
+    def shadow_anchor(self, prev_sid): # (cx, base_row) of the shadow baked in the previous sprite: lowest opaque row and the centre of its opaque pixels; cell-local.
+        a = self._shadow_anchor.get(prev_sid)
+        if a is None:
+            spr = self.sprite(prev_sid)
+            mask = pygame.mask.from_surface(spr)
+            y = spr.get_bounding_rect().bottom - 1
+            xs = [x for x in range(spr.get_width()) if mask.get_at((x, y))]
+            a = self._shadow_anchor[prev_sid] = ((min(xs) + max(xs)) / 2.0 if xs else CELL_W / 2.0, y)
+        return a
 
     def logo(self, logo_id): # Return the logo image mapped to a team logo ID.
         if logo_id in self._logos:
@@ -585,8 +596,13 @@ class Scoreboard: # Scoreboard, team roster, and match-information rendering.
             self.text_at(lo, f, str(p.num), tuple(v // 2 for v in col) if out else col, x0 + (4 if 1 <= p.num <= 9 else 1), text_y)
             right = x0 + w - 1
             fs = None if out else g.fatigue_sign(t, p.sq) if hasattr(g, "fatigue_sign") else None
-            if fs == "down" or (fs == "up" and int(getattr(g, "t_all", 0.0) * 2.5) % 2 == 0): # Fatigue arrow: red down = tired, green up = recovering (blinks).
-                fc = (232, 62, 62) if fs == "down" else (70, 212, 96)
+            if fs:
+                lv = g.fat_of(p) if hasattr(g, "fat_of") else (1.0 if fs == "down" else 0.0) # Fatigue level 0..1 decides colour and blinking.
+                if fs == "down": # Getting tired: blinking yellow up to 40 %, fixed yellow to 60 %, orange to 80 %, red to 100 %.
+                    fc, blink = ((240, 210, 40) if lv < 0.6 else (255, 150, 40) if lv < 0.8 else (232, 62, 62)), lv < 0.4
+                else: # Recovering: blinking red from 100 % to 80 %, fixed orange to 60 %, yellow to 40 %, green to 0 %.
+                    fc, blink = ((232, 62, 62) if lv >= 0.8 else (255, 150, 40) if lv >= 0.6 else (240, 210, 40) if lv >= 0.4 else (70, 212, 96)), lv >= 0.8
+            if fs and not (blink and int(getattr(g, "t_all", 0.0) * 2.5) % 2):
                 head, stem = ((y, y + 1, y + 2), (y + 3, y + 4)) if fs == "up" else ((y + 2, y + 3, y + 4), (y, y + 1))
                 for k, hy_ in enumerate(head if fs == "up" else head[::-1]): # Arrow head: 1, 3, 5 px wide towards its base.
                     n = 1 + 2 * k

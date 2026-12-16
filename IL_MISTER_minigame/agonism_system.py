@@ -28,7 +28,9 @@ from match_config import (AGON_AI_RATE, AGON_AI_SWING, AGON_CHASE_BONUS, AGON_DE
                           AGON_INTERCEPT_RANGE, AGON_PACE_RANGE, AGON_RECOVERY_BONUS, AGON_STEP, FAT_BENCH_K,
                           FAT_DEAD, FAT_EXHAUST_FROM, FAT_FITNESS_RANGE, FAT_FORM_RANGE, FAT_GK_WORK, FAT_HALF_RECOVER,
                           FAT_INJURY_K, FAT_OFF_STATES, FAT_ACT_NEUTRAL, FAT_RATE_DOWN, FAT_RATE_UP, FAT_SHOW, FAT_SPEED_MAX,
-                          FAT_SWEAT_OFF, FAT_SWEAT_ON, FAT_WALK_K, FAT_WORK_REF)
+                          FAT_SWEAT_OFF, FAT_SWEAT_ON, FAT_WALK_K, FAT_WORK_REF, AGON_PRESS_BONUS, FAT_ACT_POW, FAT_DEBUG,
+                          FAT_RUN_FROM, FAT_RUN_POW, FAT_STREAK_DECAY, FAT_STREAK_GAIN, FAT_STREAK_SPEED, FAT_STREAK_T,
+                          FAT_WALK_COST)
 
 
 FAT_SKIP = 6 # Fast championship simulation only: engine steps per fatigue update.
@@ -90,7 +92,7 @@ class AgonismMixin: # Per-team agonism level: state, behaviour multipliers, slid
             return 1.0 + AGON_CHASE_BONUS * (2.0 * g - 1.0)
         if g < 0.5:
             return 1.0 + AGON_RECOVERY_BONUS * (1.0 - 2.0 * g)
-        return 1.0
+        return 1.0 + AGON_PRESS_BONUS * (2.0 * g - 1.0) # Aggressive team without the ball: everybody closes down faster.
 
     # ---- fatigue ----
     def _fat_state(self): # [{sq: fatigue}, {sq: fatigue}]; re-created on every new match (reset_match builds a new agon_lv list).
@@ -99,6 +101,7 @@ class AgonismMixin: # Per-team agonism level: state, behaviour multipliers, slid
             self.agon_fat = [{}, {}]
             self._fast_k = {}
             self._fat_half = False
+            self._run_t = {}
         return self.agon_fat
 
     def fat_get(self, team, sq): # Fatigue 0..1 of a roster slot.
@@ -128,6 +131,14 @@ class AgonismMixin: # Per-team agonism level: state, behaviour multipliers, slid
             return None
         return "up" if 2.0 * self.agon(team) - 1.0 < -FAT_DEAD else "down"
 
+    @staticmethod
+    def fat_effort(s): # Effort of moving at s = speed / top speed: ~free up to FAT_RUN_FROM (standing, walking), then rising steeply to 1.0 at top speed.
+        s = clamp(s, 0.0, 1.15)
+        e = FAT_WALK_COST * min(s, FAT_RUN_FROM) / FAT_RUN_FROM
+        if s > FAT_RUN_FROM:
+            e += ((s - FAT_RUN_FROM) / (1.0 - FAT_RUN_FROM)) ** FAT_RUN_POW
+        return e
+
     def update_fatigue(self, dt): # Tiring above 50 %, resting below it; each player in proportion to how much he runs.
         fat = self._fat_state()
         if self.mode == "intro":
@@ -135,13 +146,18 @@ class AgonismMixin: # Per-team agonism level: state, behaviour multipliers, slid
         if self.mode == "half": # Half-time break: everybody recovers a part of the fatigue, once.
             if not self._fat_half:
                 self._fat_half = True
+                self._fat_report("half")
                 for d in fat:
                     for k in d:
                         d[k] *= 1.0 - random.uniform(FAT_HALF_RECOVER[0], FAT_HALF_RECOVER[1])
             return
         self._fat_half = False
         if self.mode == "full":
+            if not getattr(self, "_fat_rep_full", False):
+                self._fat_rep_full = True
+                self._fat_report("full")
             return
+        self._fat_rep_full = False
         if self.mode == "play" and getattr(self, "champ_headless", False): # Fast championship simulation: integrate every FAT_SKIP steps with the time of all of them.
             self._fat_acc = getattr(self, "_fat_acc", 0.0) + dt
             self._fat_n = getattr(self, "_fat_n", 0) + 1
@@ -166,18 +182,35 @@ class AgonismMixin: # Per-team agonism level: state, behaviour multipliers, slid
                 f = d.get(sq, 0.0)
                 st = self.pstats(p)
                 resist = lerp(FAT_FITNESS_RANGE, norm(st[0])) * lerp(FAT_FORM_RANGE, norm(st[2])) # < 1: fit players tire slower and recover faster.
-                work = clamp(math.hypot(p.vx, p.vv) / max(1.0, p.speed) / FAT_WORK_REF, 0.0, 2.2)
+                spd = math.hypot(p.vx, p.vv) / max(1.0, p.speed) # Fraction of top speed.
+                work = clamp(spd / FAT_WORK_REF, 0.0, 2.2) # Only used to slow the recovery (a player who keeps moving rests less).
                 if p.role == "GK":
                     work *= FAT_GK_WORK
-                if playing: # Fatigue follows the distance run (work = speed x time); the agonism bar scales the price: 0 % at 0 %, FAT_ACT_NEUTRAL at 50 %, 100 % at 100 %.
-                    act = FAT_ACT_NEUTRAL * (1.0 + e) if e < 0.0 else FAT_ACT_NEUTRAL + (1.0 - FAT_ACT_NEUTRAL) * up
-                    f += FAT_RATE_UP * act * work * resist * mdt
+                if playing: # Fatigue follows the effort of running (standing / walking almost free, long runs surcharged); the agonism bar scales the price: 0 % at 0 %, FAT_ACT_NEUTRAL at 50 %, 100 % at 100 %.
+                    rts = self.__dict__.setdefault("_run_t", {})
+                    rt = rts.get((team, sq), 0.0)
+                    rt = min(FAT_STREAK_T, rt + dt) if spd >= FAT_STREAK_SPEED else max(0.0, rt - FAT_STREAK_DECAY * dt)
+                    rts[(team, sq)] = rt
+                    effort = self.fat_effort(spd) * (1.0 + FAT_STREAK_GAIN * rt / FAT_STREAK_T)
+                    if p.role == "GK":
+                        effort *= FAT_GK_WORK
+                    act = FAT_ACT_NEUTRAL * (1.0 + e) if e < 0.0 else FAT_ACT_NEUTRAL + (1.0 - FAT_ACT_NEUTRAL) * up ** FAT_ACT_POW
+                    f += FAT_RATE_UP * act * effort * resist * mdt
                 if down > 0.0:
                     f -= FAT_RATE_DOWN * down * (1.0 - 0.4 * min(work, 1.0)) / resist * mdt
                 d[sq] = clamp(f, 0.0, 1.0)
             for sq in list(d): # Bench: always resting.
                 if sq not in on:
                     d[sq] = max(0.0, d[sq] - FAT_RATE_DOWN * FAT_BENCH_K * mdt)
+
+    def _fat_report(self, when): # FAT_DEBUG: average outfield fatigue per team (calibration aid).
+        if not FAT_DEBUG:
+            return
+        out = []
+        for team in (0, 1):
+            v = [self.fat_get(team, getattr(p, "sq", -1)) for p in self.team_p[team] if p.role != "GK" and p.state not in FAT_OFF_STATES]
+            out.append("%.1f %% (max %.1f %%)" % (100.0 * sum(v) / max(1, len(v)), 100.0 * max(v, default=0.0)))
+        print("[fatigue %s] agon %.0f %% / %.0f %%: team0 %s, team1 %s" % (when, 100 * self.agon(0), 100 * self.agon(1), out[0], out[1]))
 
     def _fast_fatigue(self, fat, mdt): # Fast simulation: every player on the pitch tires at a steady, personal rate (Fitness / Form resist it); the bench recovers.
         kd = self.__dict__.setdefault("_fast_k", {})

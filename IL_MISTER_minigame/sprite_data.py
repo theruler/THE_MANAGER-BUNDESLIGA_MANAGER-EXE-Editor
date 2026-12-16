@@ -8,7 +8,7 @@ DEFAULT_ACTIONS = { # Fallback frame sequences; E/W are ordered frames; travel m
     "order": ["kick", "dive", "header", "bicycle", "fall", "slide", "moonwalk", "cele"],
     "actions": {
         "kick": {"label": "Power Kick", "E": [1, 10, 11], "W": [49, 48, 47]},
-        "dive": {"label": "Dive", "E": [12, 13, 14, 14, 14, 14], "W": [46, 45, 44, 44, 44, 44]},
+        "dive": {"label": "Dive", "E": [12, 12, 13, 13, 13, 14], "W": [46, 46, 45, 45, 45, 44]},
         "header": {"label": "Header", "E": [16, 17, 18, 19, 20], "W": [42, 41, 40, 39, 38]},
         "bicycle": {"label": "Bicycle kick", "E": [18, 26, 12, 22, 23, 23, 24, 24], "W": [26, 36, 46, 35, 35, 34, 34]},
         "fall": {"label": "Collision fall", "E": [12, 13, 14, 14, 14], "W": [46, 45, 44, 44, 44]},
@@ -109,6 +109,15 @@ def run_stride_step(stride, was_still, face_changed, dt, moved): # Original rule
 
 def stand_sid(team, d): # Return the standing sprite ID for a team and direction.
     return team_sprite_offset(team) + STAND_K[d]
+
+
+SHADOW_SID = 148 # Ground shadow of the keeper dive (cell 148 of 27.VGA: 9x1 px at x 2..10, y 10 of the cell). Rendering only, never written in the TORE replay.
+DIVE_SHADOW_PREV = {team_sprite_offset(t) + k: team_sprite_offset(t) + prev # Frames whose baked shadow was removed -> last frame that still has its own shadow (the base the new shadow copies).
+                    for t in (0, 1) for k, prev in ((13, 12), (14, 12), (45, 46), (44, 46))}
+DIVE_LIFT = (2.5, 6.0) # Keeper dive peak height in px (min, max); 6.0 is the old fixed value. Airtime scales with sqrt(height): low dive = shorter fall.
+DIVE_LIFT_Z_REF = 10.0 # Ball height (predicted at ~0.3 s) that gives the maximum dive height; a ground ball gives the minimum.
+DIVE_LIFT_JITTER = 0.7 # Random +- px on top, so two similar shots do not look identical.
+SHADOW_TWEAK = (0, 0) # Manual (dx, dy) in screen pixels added to the automatic shadow position.
 
 
 def action_sids(team, key, side): # Return the configured sprite IDs for an action and team direction.
