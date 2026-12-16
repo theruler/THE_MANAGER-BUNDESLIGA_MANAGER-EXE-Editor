@@ -1658,9 +1658,9 @@ def main(): # Parse launch options, load resources, initialize the game, and run
     asset_dirs = [exe_dir, os.path.join(exe_dir, "data"), app_dir, os.path.join(app_dir, "data"), cwd, os.path.join(cwd, "data")] + ([pic] if pic else [])
     field_path = resources.find_asset("campo.png", asset_dirs)
     board_path = resources.find_asset("tabellone.png", asset_dirs)
-    sheet_path = graphics_system.find_file(pic, "27") if pic else None
-    need_pic = [(stem + ".vga", graphics_system.find_file(pic, stem) if pic else None) for stem in ("27", graphics_system.PIC_EVENTS, graphics_system.PIC_DIGITS, graphics_system.PIC_ICONS, graphics_system.PIC_YESNO, graphics_system.PIC_BUTTON)] # 27 sprites, 8 events + clock, 38 digits, 1 roster icon.
-    missing = [n for n, p in (("campo.png", field_path), ("tabellone.png", board_path)) if p is None]
+    sheet_path = graphics_system.bundled_sheet() # 27.VGA comes from the bundle (sys._MEIPASS), not from the PIC folder.
+    need_pic = [(stem + ".vga", graphics_system.find_file(pic, stem) if pic else None) for stem in (graphics_system.PIC_EVENTS, graphics_system.PIC_DIGITS, graphics_system.PIC_ICONS, graphics_system.PIC_YESNO, graphics_system.PIC_BUTTON)] # 8 events + clock, 38 digits, 1 roster icon.
+    missing = [n for n, p in (("campo.png", field_path), ("tabellone.png", board_path), ("27.VGA (bundled)", sheet_path)) if p is None]
     pic_missing = [n for n, p in need_pic if p is None]
     if pic_missing:
         missing.append("Original PIC Folder (" + ", ".join(pic_missing) + ")")

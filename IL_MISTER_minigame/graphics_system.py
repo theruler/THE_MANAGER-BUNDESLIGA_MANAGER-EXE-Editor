@@ -1,5 +1,6 @@
 import math
 import os
+import sys
 import pygame
 
 from game_utils import clamp
@@ -96,6 +97,14 @@ def vga_surface(img, palette, transparent0): # Convert indexed VGA pixels into a
     out[2::4] = pix.translate(bytes(c[2] for c in pal[:256]))
     out[3::4] = pix.translate(_ALPHA_LUT) if transparent0 else b"\xff" * (w * h)
     return pygame.image.frombuffer(bytes(out), (w, h), "RGBA").convert_alpha()
+
+def bundled_sheet(): # 27.VGA shipped inside the program (PyInstaller --add-data -> sys._MEIPASS; from source: next to this file or in ./data). The PIC folder copy is never used.
+    base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+    for folder in (base, os.path.join(base, "data")):
+        p = find_file(folder, "27")
+        if p:
+            return p
+    return None
 
 def find_file(folder, stem, ext=".vga"): # Find an asset by case-insensitive filename stem (and extension) inside a folder.
     if folder and os.path.isdir(folder):
