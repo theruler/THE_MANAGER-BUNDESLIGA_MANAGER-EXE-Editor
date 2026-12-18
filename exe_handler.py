@@ -299,11 +299,12 @@ GAME_PROFILES = {
         "immutable_signature": {
             "header_size": 0x6CB0,
             "relocation_table_offset": 0x1C,
-            "relocation_count": [6946,6940],
+            "relocation_count": [6946,6940,6936],
             "relocation_topology_sha256": [
                 "8D0F8560784383D50D92DB5902B9ABF4ADA29D34035CD6FE18F14E2EEE29611E",
                 "7A3E76BF470E0CC8F760A9BB231BC25EEDBA7E70EFEA434BD0F810FBC4155AE1", # patch conceded points in history with 3 points rule
                 "A5D451E0485445E161CBC1118FA3D68FC95BCAF0F661B39E6F46E46DB2208211", # patch labels like Amiga's screens + internal scene playback
+                "E6FF7320C886E1C592EC598532B07933E31C70F5BD3F7E0FF32A7FABDBBE2547", # patch options lines
             ],
             "entry_cs": 0x3A01,
             "entry_ip": 0x0016,
