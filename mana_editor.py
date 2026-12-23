@@ -108,7 +108,9 @@ def guess_league1_size(parsed: dict) -> int:
     return 20 if (teams[18]["rank"], teams[19]["rank"]) == (19, 20) else 18
 
 
-UEFA_MIN_MEAN = 79
+UEFA_MIN_MEAN = 79  # Legacy RANDOMIZE threshold; RANK uses the wider band below.
+UEFA_MEAN_MIN = 72
+UEFA_MEAN_MAX = 85
 
 
 def uefa_mean(europe: list) -> float:
@@ -117,8 +119,280 @@ def uefa_mean(europe: list) -> float:
 
 
 def uefa_mean_ok(europe: list) -> bool:
+    """Visual warning threshold only; it never blocks saving."""
     vals = [v for e in europe for v in e["ctf"]]
-    return bool(vals) and sum(vals) // len(vals) >= UEFA_MIN_MEAN
+    if not vals:
+        return False
+    return (sum(vals) / len(vals)) >= UEFA_MIN_MEAN
+
+
+def generate_ranked_uefa_stats(lo: int, hi: int, rng=random) -> list[list[int]]:
+    """Generate an ordered UEFA strength curve spanning the selected range.
+
+    The curve has three deliberately different zones: a more differentiated
+    elite group, a broad randomly-shaped middle, and a multi-team lower tail
+    that reaches the bottom of the selected range gradually. Equal team means
+    are allowed outside the elite group. The global mean is randomized within
+    72-85 whenever that is mathematically possible for the selected range.
+    """
+    if lo > hi:
+        lo, hi = hi, lo
+    if lo < 0 or hi > 99:
+        raise ValueError("UEFA stats range must be between 0 and 99.")
+
+    n = N_EUROPE
+    span = hi - lo
+    global_min = max(UEFA_MEAN_MIN, lo)
+    global_max = min(UEFA_MEAN_MAX, hi)
+    if global_min > global_max:
+        raise ValueError(
+            f"The selected range {hi}-{lo} cannot produce an overall UEFA "
+            f"mean between {UEFA_MEAN_MIN} and {UEFA_MEAN_MAX}."
+        )
+    if span == 0:
+        return [[lo, lo, lo] for _ in range(n)]
+
+    # Keep both ends close to the user's limits without forcing an identical
+    # 99-99-99 / 10-10-10 triple for the strongest or weakest team.
+    bottom_margin_max = min(
+        6,
+        max(1, 3 * span - 2),
+        max(0, int(3 * global_max - 3 * lo - 1)),
+    )
+    bottom_margin = rng.randint(1, bottom_margin_max) if bottom_margin_max > 0 else 0
+    bottom_total = 3 * lo + bottom_margin
+
+    required_top_total = (
+        global_min * 3 * n - bottom_total + (n - 2)
+    ) // (n - 1)
+    top_margin_max = min(
+        9,
+        max(1, 3 * span - 1),
+        max(0, 3 * hi - required_top_total),
+        max(0, 3 * hi - bottom_total - 1),
+    )
+    # Very occasionally allow the absolute maximum, but do not make a
+    # three-identical-values maximum the normal outcome.
+    rare_maximum = span >= 20 and top_margin_max > 0 and rng.random() < 0.005
+    top_margin = 0 if rare_maximum or top_margin_max <= 0 else rng.randint(1, top_margin_max)
+    top_total = 3 * hi - top_margin
+
+    if top_total <= bottom_total:
+        raise ValueError(
+            f"The range {hi}-{lo} is too narrow to create different ranked "
+            "team averages while keeping the global mean between 72 and 85."
+        )
+
+    # Build a visibly differentiated top group. Each elite step loses at
+    # least two points from the three-value sum, with random extra drops.
+    initial_steps = min(9, max(0, (top_total - bottom_total) // 12))
+    max_drop = min(45, (top_total - bottom_total) // 4)
+    base_clearance = min(
+        3.0,
+        max(0.0, (top_total / 3 - bottom_total / 3) * 0.05),
+        max(0.0, (hi - global_min) * 0.25),
+    )
+    chosen = None
+
+    # For tight ranges relax the elite/middle gap and, only if needed,
+    # reduce the number of specially separated top teams.
+    for clearance_factor in (1.0, 0.5, 0.0):
+        clearance = base_clearance * clearance_factor
+        for steps in range(initial_steps, -1, -1):
+            min_drop = steps * 2
+            local_max_drop = max(min_drop, max_drop)
+            if steps == 0:
+                drop_candidates = [0]
+            else:
+                preferred = rng.randint(min_drop, local_max_drop)
+                drop_candidates = sorted(
+                    range(min_drop, local_max_drop + 1),
+                    key=lambda value: (abs(value - preferred), rng.random()),
+                )
+
+            for total_drop in drop_candidates:
+                elite = [top_total]
+                if steps:
+                    extra = total_drop - 2 * steps
+                    weights = [rng.uniform(0.55, 1.45) for _ in range(steps)]
+                    raw = [extra * weight / sum(weights) for weight in weights] if extra else [0] * steps
+                    additions = [int(value) for value in raw]
+                    remainder = extra - sum(additions)
+                    order = sorted(
+                        range(steps),
+                        key=lambda index: (raw[index] - additions[index], rng.random()),
+                        reverse=True,
+                    )
+                    for index in order[:remainder]:
+                        additions[index] += 1
+                    for drop in (2 + value for value in additions):
+                        elite.append(elite[-1] - drop)
+
+                middle_count = n - len(elite) - 1
+                elite_floor = elite[-1]
+                elite_sum = sum(elite)
+                target_min = max(
+                    global_min * 3 * n,
+                    elite_sum + bottom_total + middle_count * bottom_total,
+                )
+                target_max = min(
+                    global_max * 3 * n,
+                    int(elite_sum + bottom_total + middle_count * (elite_floor - 3 * clearance)),
+                )
+                if target_min <= target_max:
+                    chosen = (elite, middle_count, target_min, target_max, clearance)
+                    break
+            if chosen:
+                break
+        if chosen:
+            break
+
+    if not chosen:
+        raise ValueError(
+            f"The range {hi}-{lo} cannot span its endpoints and also keep the "
+            f"overall UEFA mean between {UEFA_MEAN_MIN} and {UEFA_MEAN_MAX}."
+        )
+
+    elite, middle_count, target_min, target_max, _clearance = chosen
+    target_total = rng.randint(target_min, target_max)
+    target_mean = target_total / (3 * n)
+    elite_floor = elite[-1]
+    bottom_mean = bottom_total / 3
+    middle_mean = (target_mean * n - sum(elite) / 3 - bottom_mean) / middle_count
+    if elite_floor > bottom_total:
+        beta_mean = (middle_mean - bottom_mean) / (elite_floor / 3 - bottom_mean)
+    else:
+        beta_mean = 0.0
+    beta_mean = max(0.0, min(1.0, beta_mean))
+
+    # A lower concentration creates a wider, less clustered middle section.
+    concentration = rng.uniform(4.5, 8.5)
+    if beta_mean <= 0.0:
+        samples = [0.0] * middle_count
+    elif beta_mean >= 1.0:
+        samples = [1.0] * middle_count
+    else:
+        alpha = max(0.15, beta_mean * concentration)
+        beta = max(0.15, (1.0 - beta_mean) * concentration)
+        samples = [rng.betavariate(alpha, beta) for _ in range(middle_count)]
+
+    middle_totals = sorted(
+        (int(round(bottom_total + value * (elite_floor - bottom_total))) for value in samples),
+        reverse=True,
+    )
+
+    # Turn the weakest section into a gradual multi-team tail. This prevents
+    # the minimum from appearing only as a sudden drop at position 136.
+    profile = None
+    for tail_count in range(min(12, len(middle_totals)), -1, -1):
+        if tail_count == 0:
+            core = list(middle_totals)
+            tail = []
+            floor_value = bottom_total
+        else:
+            core = middle_totals[:-tail_count]
+            tail_start = middle_totals[-tail_count]
+            if tail_count == 1:
+                tail = [tail_start]
+            else:
+                tail_end = min(tail_start, bottom_total + 1)
+                total_drop = tail_start - tail_end
+                weights = [rng.uniform(0.65, 1.35) for _ in range(tail_count - 1)]
+                if total_drop > 0:
+                    raw_drops = [total_drop * weight / sum(weights) for weight in weights]
+                    drops = [int(value) for value in raw_drops]
+                    remainder = total_drop - sum(drops)
+                    order = sorted(
+                        range(len(raw_drops)),
+                        key=lambda index: (raw_drops[index] - drops[index], rng.random()),
+                        reverse=True,
+                    )
+                    for index in order[:remainder]:
+                        drops[index] += 1
+                else:
+                    drops = [0] * (tail_count - 1)
+                tail = [tail_start]
+                for drop in drops:
+                    tail.append(tail[-1] - drop)
+                tail[-1] = tail_end
+            floor_value = tail_start
+
+        fixed_total = sum(elite) + bottom_total + sum(tail)
+        if fixed_total + len(core) * floor_value <= target_total <= fixed_total + len(core) * elite_floor:
+            profile = (core, tail, floor_value, fixed_total)
+            break
+
+    if profile is None:
+        raise ValueError(
+            f"The range {hi}-{lo} cannot produce a gradual ranked UEFA tail "
+            f"while keeping the overall mean between {UEFA_MEAN_MIN} and {UEFA_MEAN_MAX}."
+        )
+
+    core, tail, floor_value, fixed_total = profile
+    difference = target_total - (fixed_total + sum(core))
+
+    # Correct sampling noise without changing order or flattening the tail.
+    while difference:
+        if difference > 0:
+            available = [index for index, value in enumerate(core) if value < elite_floor]
+            if not available:
+                raise ValueError("Unable to balance the ranked UEFA values for this range.")
+            rng.shuffle(available)
+            step = max(1, difference // len(available))
+            for index in available:
+                amount = min(step, elite_floor - core[index], difference)
+                core[index] += amount
+                difference -= amount
+                if difference <= 0:
+                    break
+        else:
+            available = [index for index, value in enumerate(core) if value > floor_value]
+            if not available:
+                raise ValueError("Unable to balance the ranked UEFA values for this range.")
+            rng.shuffle(available)
+            step = max(1, (-difference) // len(available))
+            for index in available:
+                amount = min(step, core[index] - floor_value, -difference)
+                core[index] -= amount
+                difference += amount
+                if difference >= 0:
+                    break
+
+    core.sort(reverse=True)
+    team_totals = elite + core + tail + [bottom_total]
+    if len(team_totals) != n:
+        raise RuntimeError("Invalid internal UEFA ranking length.")
+
+    def _organic_triple(total: int) -> list[int]:
+        base, remainder = divmod(total, 3)
+        balanced = [base + (1 if index < remainder else 0) for index in range(3)]
+        max_deviation = min(9, max(1, span))
+        min_spread = 3 if span >= 3 else 1
+        candidates = []
+        fallback = balanced
+        fallback_spread = 0
+
+        for _ in range(120):
+            d1 = rng.randint(-max_deviation, max_deviation)
+            d2 = rng.randint(-max_deviation, max_deviation)
+            d3 = -d1 - d2
+            if abs(d3) > max_deviation:
+                continue
+            candidate = [balanced[0] + d1, balanced[1] + d2, balanced[2] + d3]
+            if not all(lo <= value <= hi for value in candidate):
+                continue
+            spread_value = max(candidate) - min(candidate)
+            if spread_value > fallback_spread:
+                fallback = candidate
+                fallback_spread = spread_value
+            if min_spread <= spread_value <= min(12, span):
+                candidates.append(candidate)
+
+        stats = list(rng.choice(candidates) if candidates else fallback)
+        rng.shuffle(stats)
+        return stats
+
+    return [_organic_triple(total) for total in team_totals]
 
 
 PLAYER_ROLES = ["P"]*2 + ["D"]*5 + ["C"]*8 + ["A"]*5
@@ -1752,7 +2026,7 @@ class _UefaTab(ttk.Frame):
         mean = uefa_mean(self._parsed["europe"])
         ok = uefa_mean_ok(self._parsed["europe"])
         self._mean_lbl.config(
-            text=f"UEFA mean: {mean:.1f}  (min {UEFA_MIN_MEAN})  " + ("OK" if ok else "TOO LOW"),
+            text=f"UEFA mean: {mean:.1f}  (min 79.0)  " + ("OK" if ok else "TOO LOW"),
             foreground="#1e8449" if ok else RED)
 
     def _randomize_all(self):
@@ -1786,6 +2060,30 @@ class _UefaTab(ttk.Frame):
         self._refresh_mean()
         if self._on_dirty:
             self._on_dirty()
+
+    def _rank_all(self):
+        lo = self._rnd_min.get_int()
+        hi = self._rnd_max.get_int()
+        if lo > hi:
+            lo, hi = hi, lo
+        try:
+            vals = generate_ranked_uefa_stats(lo, hi)
+        except ValueError as exc:
+            messagebox.showwarning("UEFA RANK", str(exc), parent=self)
+            return
+
+        self._building = True
+        for (_, ctf_fes), team_values in zip(self._entries, vals):
+            for fe, value in zip(ctf_fes, team_values):
+                fe.set_int(value)
+        self._building = False
+
+        for idx in range(N_EUROPE):
+            self._wb(idx, notify=False)
+        self._refresh_mean()
+        if self._on_dirty:
+            self._on_dirty()
+
     def _wb(self, idx: int, notify: bool = True):
         if self._building:
             return
@@ -1822,6 +2120,7 @@ class _UefaTab(ttk.Frame):
         self._rnd_min.set_int(40)
         self._rnd_min.pack(side="left", padx=(0, 6))
         ttk.Button(tb, text="RANDOMIZE", command=self._randomize_all).pack(side="left")
+        ttk.Button(tb, text="RANK", command=self._rank_all).pack(side="left", padx=(4, 0))
         self._mean_lbl = ttk.Label(tb, text="", font=("Segoe UI", 9, "bold"))
         self._mean_lbl.pack(side="left", padx=(16, 0))
         sep_canvas = tk.Canvas(self, height=3, bg="#aab4be", highlightthickness=0)
@@ -2013,7 +2312,7 @@ class ManaEditorWindow(_UndoRedoMixin, tk.Toplevel):
         super().__init__(parent)
         if game:
             set_char_game(game)
-        self.title("MANA.DAT Editor v1.5.1 - By TheRuler76")
+        self.title("MANA.DAT Editor v1.5.2 - By TheRuler76")
         self.geometry("1230x690")
         self.minsize(1000, 600)
         self.configure(bg=BG)
