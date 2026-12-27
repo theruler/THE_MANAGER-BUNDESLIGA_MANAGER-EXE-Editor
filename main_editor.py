@@ -49,7 +49,7 @@ from exe_settings_mixin import ExeSettingsMixin
 from string_codec_mixin import StringCodecMixin, TextTransactionError
 from preview_dialog import show_preview_dialog, show_integrity_dialog
 
-APP_VERSION = "2.9.17"
+APP_VERSION = "2.9.18"
 APP_TITLE = f"THE MANAGER/BMP - FLTD/BMH Editor v{APP_VERSION} ——— by TheRuler76 & Nobody"
 DEFAULT_LANGUAGE = "en"
 ICON_FILE = "THE_MANAGER_String_Editor.ico"
@@ -155,6 +155,7 @@ class DOSTranslationEditor(ExeSettingsMixin, StringCodecMixin):
         self._last_valid_subst = None
         self._last_valid_teams = None
         self._last_valid_goal_frames = None
+        self._last_valid_training_chars = None
         self._converted_to_extended = False
         self._integrity_fixed = False
         self.filter_records = ()
@@ -655,6 +656,15 @@ class DOSTranslationEditor(ExeSettingsMixin, StringCodecMixin):
         self.goal_frames_combo.bind("<Return>", self._commit_goal_frames)
         self.goal_frames_combo.bind("<KP_Enter>", self._commit_goal_frames)
         self.goal_frames_combo.bind("<FocusOut>", self._commit_goal_frames)
+        self.training_chars_container = ttk.Frame(settings_frame)
+        self.training_chars_label = self._reg(ttk.Label(self.training_chars_container, font=("Segoe UI", 9, "bold")), "header.training_chars")
+        self.training_chars_label.pack(side=tk.LEFT, padx=(0, 8))
+        self.training_chars_var = tk.StringVar()
+        validate_cmd = (self.root.register(self._training_chars_input_ok), "%P")
+        self.training_chars_entry = ttk.Entry(self.training_chars_container, textvariable=self.training_chars_var, width=7, justify=tk.CENTER, font=("Consolas", 10), validate="key", validatecommand=validate_cmd)
+        self.training_chars_entry.pack(side=tk.LEFT)
+        for sequence in ("<Return>", "<KP_Enter>", "<FocusOut>"):
+            self.training_chars_entry.bind(sequence, self._commit_training_chars)
         self._wdl_char_values = [bytes([i]).decode("cp437") for i in range(0x20, 0x7e)]
         self.flag_container = ttk.Frame(settings_frame)
         flag_title_row = ttk.Frame(self.flag_container)
@@ -786,6 +796,7 @@ class DOSTranslationEditor(ExeSettingsMixin, StringCodecMixin):
         self._sync_subst_widget()
         self._sync_teams_widget()
         self._sync_goal_frames_widget()
+        self._sync_training_chars_widget()
         self._sync_wdl_widget()
         self._sync_flag_widget()
         self._sync_credits_widget()
@@ -2080,6 +2091,8 @@ class DOSTranslationEditor(ExeSettingsMixin, StringCodecMixin):
                 extended_layout.detect(self.exe_data, self.profile) is not None
             ),
             points_var_changed=self._points_var_changed(),
+            training_chars_changed=self._range_changed(
+                self._training_chars_offset(), self._TRAINING_CHARS_LEN),
         )
 
     def _range_changed(self, offset, size):
@@ -2125,6 +2138,7 @@ class DOSTranslationEditor(ExeSettingsMixin, StringCodecMixin):
             "subst_gk": (self._subst_gk_offset(), 8),
             "teams":    (self._teams_offset(), 16),
             "wdl":      (self._wdl_offset(), 6),
+            "training_chars": (self._training_chars_offset(), self._TRAINING_CHARS_LEN),
         }
         kwargs = {}
         for name, (offset, size) in fields.items():
@@ -2219,7 +2233,7 @@ class DOSTranslationEditor(ExeSettingsMixin, StringCodecMixin):
     def _reset_state(self):
         self._invalidate_diff_preview("reset", refresh=False)
         self._init_document_state()
-        for var in (self.year_var, self.money_a_var, self.money_b_var, self.subst_gk_var, self.subst_var,self.teams_var, self.goal_frames_var, self.region_a_var, self.region_b_var):
+        for var in (self.year_var, self.money_a_var, self.money_b_var, self.subst_gk_var, self.subst_var,self.teams_var, self.goal_frames_var, self.training_chars_var, self.region_a_var, self.region_b_var):
             var.set("")
         self._reset_filter_vars()
         self.filter_combos[1].config(values=("All",))
@@ -2719,6 +2733,7 @@ class DOSTranslationEditor(ExeSettingsMixin, StringCodecMixin):
             self._read_year_from_exe, self._read_money_from_exe, self._read_region_from_exe,
             self._read_points_from_exe, self._read_subst_from_exe,
             self._read_teams_from_exe, self._read_goal_frames_from_exe,
+            self._read_training_chars_from_exe,
             self._read_wdl_from_exe,
             self._read_flag_from_exe,
             self._read_credits_from_exe,
@@ -2853,3 +2868,13 @@ class DOSTranslationEditor(ExeSettingsMixin, StringCodecMixin):
         return True
 
 __all__ = ['DOSTranslationEditor']
+
+
+def main():
+    root = tk.Tk()
+    DOSTranslationEditor(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

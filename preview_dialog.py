@@ -46,6 +46,8 @@ def show_preview_dialog(
     goal_frames_offset   = None,
     wdl_changed: bool    = False,
     wdl_offset           = None,
+    training_chars_changed: bool = False,
+    training_chars_offset = None,
     match_flag_changed: bool = False,
     match_flag_config        = None,
 ) -> None:
@@ -93,6 +95,7 @@ def show_preview_dialog(
         tr("preview.sum.substitutions", value=flag(subst_gk_changed)),
         tr("preview.sum.teams", value=flag(teams_changed)),
         tr("preview.sum.goal_frames", value=flag(goal_frames_changed)),
+        tr("preview.sum.training_chars", value=flag(training_chars_changed)),
         tr("preview.sum.wdl", value=flag(wdl_changed)),
         tr("preview.sum.match", value=flag(match_flag_changed)),
         "",

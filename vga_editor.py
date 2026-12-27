@@ -2757,8 +2757,8 @@ class PicEditorPanel(ttk.Frame):
 
 if __name__ == "__main__":
     _root = tk.Tk()
-    _root.title("VGA Editor v1.5.0 - by TheRuler76")
-    _root.geometry("1200x800")
+    _root.title("VGA Editor v1.5.2 - by TheRuler76")
+    _root.geometry("1200x856")
     _panel = PicEditorPanel(_root)
     _panel.pack(fill=tk.BOTH, expand=True)
     if len(sys.argv) > 1:

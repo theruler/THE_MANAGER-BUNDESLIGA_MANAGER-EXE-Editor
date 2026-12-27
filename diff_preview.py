@@ -620,6 +620,7 @@ def build_diff_preview(
     integrity_fix_applied: bool = False,
     extended_layout_active: bool = False,
     points_var_changed: bool = False,
+    training_chars_changed: bool = False,
 ) -> dict:
     baseline_before = bytes(baseline_data)
     current_before = bytes(current_data)
@@ -894,6 +895,7 @@ def build_diff_preview(
             "integrity_fix_applied": bool(integrity_fix_applied),
             "extended_layout_active": bool(extended_layout_active),
             "points_var_changed": bool(points_var_changed),
+            "training_chars_changed": bool(training_chars_changed),
         },
     }
 

@@ -187,6 +187,7 @@ GAME_PROFILES = {
         "code_ptrs":   [(0x2DEB3, 0x58226), (0x2DEFA, 0x58236)],
         "fixed_strings": [(0x56174, 8)],
         "code_year": 0x12A18,
+        "training_chars": 0x56184,
         "start_money": (0x132DC, 0x132FA),
         "code_year_max": [(0x130d2, 0x2d257, 0x3967a), (0x0833)],
         "code_year-1963": (0x12A0E, 0x30bce),

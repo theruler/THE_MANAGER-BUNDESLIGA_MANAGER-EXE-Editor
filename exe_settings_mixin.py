@@ -426,6 +426,70 @@ class _PointsMixin:
         self._update_save_state()
 
 
+class _TrainingCharsMixin:
+
+    # Fixed, in-place field: never relocated, never longer than this.
+    _TRAINING_CHARS_LEN = 5
+
+    def _training_chars_offset(self):
+        if not self._supported_loaded():
+            return None
+        offset = self.profile.get("training_chars")
+        size = self._TRAINING_CHARS_LEN
+        if not isinstance(offset, int) or offset < 0 or offset + size > len(self.exe_data):
+            return None
+        if not all(0x20 <= b <= 0x7E for b in self.exe_data[offset:offset + size]):
+            return None
+        return offset
+
+    def _training_chars_input_ok(self, proposed):
+        # Tk key/paste validator: printable ASCII, at most 5 characters.
+        return len(proposed) <= self._TRAINING_CHARS_LEN and all(" " <= c <= "~" for c in proposed)
+
+    def _sync_training_chars_widget(self):
+        if not hasattr(self, "training_chars_entry"):
+            return
+        if self._training_chars_offset() is not None:
+            if not self.training_chars_container.winfo_manager():
+                kwargs = {"fill": tk.X, "pady": 6}
+                if self.flag_container.winfo_manager():
+                    kwargs["before"] = self.flag_container
+                self.training_chars_container.pack(**kwargs)
+            self.training_chars_entry.config(state=tk.NORMAL)
+            return
+        self.training_chars_entry.config(state=tk.DISABLED)
+        self.training_chars_container.pack_forget()
+        self.training_chars_var.set("")
+        self._last_valid_training_chars = None
+
+    def _read_training_chars_from_exe(self):
+        offset = self._training_chars_offset()
+        if offset is None:
+            self._last_valid_training_chars = None
+        else:
+            raw = bytes(self.exe_data[offset:offset + self._TRAINING_CHARS_LEN])
+            self._last_valid_training_chars = raw.decode("ascii")
+        self.training_chars_var.set(self._last_valid_training_chars or "")
+        self._sync_training_chars_widget()
+
+    def _commit_training_chars(self, event=None):
+        offset = self._training_chars_offset()
+        if offset is None:
+            return
+        text = self.training_chars_var.get()
+        size = self._TRAINING_CHARS_LEN
+        if len(text) != size or not self._training_chars_input_ok(text):
+            self.training_chars_var.set(self._last_valid_training_chars or "")
+            return
+        self._last_valid_training_chars = text
+        payload = text.encode("ascii")
+        if bytes(self.exe_data[offset:offset + size]) == payload:
+            return
+        self.exe_data[offset:offset + size] = payload
+        self._invalidate_diff_preview("training-chars-change")
+        self._update_save_state()
+
+
 class _WdlMixin:
 
     def _wdl_offset(self):
@@ -1997,7 +2061,7 @@ class _CreditsMixin:
         }
 
 
-class ExeSettingsMixin(_CreditsMixin, _YearMixin, _MoneyMixin, _RegionMixin, _PointsMixin, _SustMixin, _20TeamsMixin, _GoalFramesMixin, _WdlMixin, _MatchFlagMixin):
+class ExeSettingsMixin(_CreditsMixin, _YearMixin, _MoneyMixin, _RegionMixin, _PointsMixin, _SustMixin, _20TeamsMixin, _GoalFramesMixin, _TrainingCharsMixin, _WdlMixin, _MatchFlagMixin):
     pass
 
 
