@@ -23,7 +23,7 @@ PLAYER_STEP_PX = 2.0 # Default run speed in px per frame (measured on the origin
 BALL_MOVE_MIN = 0.5 # Ball displacement (px) from which the ball sprite advances one rotation phase.
 BALL_Y_MIN = -Y_OFFSET if ALLOW_NEGATIVE_BALL_Y else 0
 WIN_W, WIN_H = 182, 96
-SCROLL_MAX_X, SCROLL_MAX_Y = 137, 15
+SCROLL_MAX_X, SCROLL_MAX_Y = 138, 16
 SIGNATURES = (b"BM-Ed1.0-WK\x00", b"BM-Ed1.3-WK\x00")
 GOAL_L = ((0, 0, 24, 20), (0, 54)) 
 GOAL_R = ((24, 0, 46, 20), (296, 54))
@@ -143,6 +143,9 @@ class Graphics:
         self.sheet = _to_rgba(loaded["27"]) if loaded["27"] else None
         self.goals = _to_rgba(loaded["29"]) if loaded["29"] else None
         self._cache = {}
+        for c, ids in (("B", range(142, 145)), ("S", range(145, 148))):
+            boxes = [spr.getchannel("A").getbbox() for spr in map(self.sprite, ids) if spr is not None]
+            SPRITE_BOTTOM[c] = max((b[3] for b in boxes if b), default=CELL_H)
 
     def _placeholder(self, sid):
         if sid not in self._cache:
@@ -180,6 +183,13 @@ class Graphics:
 MAX_FRAMES = 256
 FW, FH = 320, 112
 MAX_Y = FH - Y_OFFSET - CELL_H
+# Lowest opaque row + 1 of ball ("B") and shadow ("S") inside their cell; measured by Graphics.
+SPRITE_BOTTOM = {"B": CELL_H, "S": CELL_H}
+
+
+def max_y(sid=None):
+    """Lowest y a sprite can take while its visible pixels stay inside the field."""
+    return MAX_Y if sid is None else FH - Y_OFFSET - SPRITE_BOTTOM.get(cls(sid), CELL_H)
 SOUNDS = [("snd.goal", "#2e9e3e"), ("snd.whistle", "#d4b000"), ("snd.disapproval", "#e07020"), ("snd.missed", "#3a5bd0")]
 KINDS = {"T": "kind.T", "V": "kind.V"}
 VARIANTS = {"": "var.none", "E": "var.E", "J": "var.J"}
@@ -656,10 +666,10 @@ def xlim(sid):
     return 0, FW - sprite_w(sid)
 
 
-def clamp_field(seq, xlo=0, xhi=FW - 1, tol=0.5, ylo=0.0):
+def clamp_field(seq, xlo=0, xhi=FW - 1, tol=0.5, ylo=0.0, yhi=MAX_Y):
     out, hit = [], False
     for x, y in seq:
-        cx, cy = min(max(x, float(xlo)), float(xhi)), min(max(y, float(ylo)), float(MAX_Y))
+        cx, cy = min(max(x, float(xlo)), float(xhi)), min(max(y, float(ylo)), float(yhi))
         if abs(cx - x) > tol or abs(cy - y) > tol:
             hit = True
         out.append((cx, cy))
@@ -1115,12 +1125,20 @@ def _pil_enum(group, name):
 _DITHER_NONE = _pil_enum("Dither", "NONE")
 _DITHER_FS = _pil_enum("Dither", "FLOYDSTEINBERG")
 _Q_MEDIANCUT = _pil_enum("Quantize", "MEDIANCUT")
+# No preset drops frames. "lossy" is the largest RGB distance a pixel may drift from the original.
 GIF_PRESETS = {
-    "Smallest file":   dict(colors=32, shared=True, dither=False, step=2, optimize=True),
-    "Small":           dict(colors=64, shared=True, dither=False, step=1, optimize=True),
-    "Balanced":        dict(colors=128, shared=True, dither=False, step=1, optimize=True),
-    "High quality":    dict(colors=256, shared=True, dither=False, step=1, optimize=True),
-    "Maximum quality": dict(colors=256, shared=False, dither=True, step=1, optimize=True),
+    "Smallest file":   dict(colors=16, shared=True, dither=False, lossy=40, optimize=True),
+    "Small":           dict(colors=32, shared=True, dither=False, lossy=24, optimize=True),
+    "Balanced":        dict(colors=64, shared=True, dither=False, lossy=12, optimize=True),
+    "High quality":    dict(colors=256, shared=True, dither=False, lossy=0, optimize=True),
+    "Maximum quality": dict(colors=256, shared=False, dither=True, lossy=0, optimize=True),
+}
+# Labels for options that the language files do not have.
+GIF_EXTRA_TEXT = {
+    "it": ("Compressione lossy (0 = nessuna):",
+           "Per ridurre ancora: scala 1×, meno colori, più lossy, niente dithering.\nLa lossy richiede la palette condivisa. I frame restano tutti."),
+    "en": ("Lossy compression (0 = off):",
+           "To shrink further: scale 1×, fewer colours, more lossy, no dithering.\nLossy needs the shared palette. All frames are kept."),
 }
 GIF_PRESET_KEYS = {"Smallest file": "gif.p.smallest", "Small": "gif.p.small", "Balanced": "gif.p.balanced",
                    "High quality": "gif.p.high", "Maximum quality": "gif.p.max", "Custom": "gif.p.custom"}
@@ -1156,7 +1174,140 @@ def _gif_shared_palette(frames, colors):
     return sheet.quantize(colors=colors, method=_Q_MEDIANCUT, dither=_DITHER_NONE)
 
 
-def build_gif(frames, durations, colors=256, dither=False, shared=True, optimize=True, loop=True, scale=1, smooth=False, progress=None):
+def _gif_lzw(data, w, mcs, near, clear_index):
+    """LZW-encode palette indices. With `near`, extend matches using similar colours.
+    Returns (encoded bytes, indices actually written)."""
+    clear, eoi = 1 << mcs, (1 << mcs) + 1
+    out, written = bytearray(), bytearray()
+    acc = bits = 0
+    size, nxt = mcs + 1, eoi + 1
+    table, kids, strings = {}, {}, {}
+
+    def emit(code):
+        nonlocal acc, bits
+        acc |= code << bits
+        bits += size
+        while bits >= 8:
+            out.append(acc & 255)
+            acc >>= 8
+            bits -= 8
+
+    emit(clear)
+    pos, total = 0, len(data)
+    while pos < total:
+        code = data[pos]
+        match = [code]
+        pos += 1
+        while pos < total:
+            c = data[pos]
+            child = table.get((code << 8) | c)
+            if child is None:
+                if near is not None and c != clear_index:
+                    best = 1e9
+                    for sym, cand in kids.get(code, ()):
+                        d = near[c].get(sym)
+                        if d is not None and d < best:
+                            best, child, pick = d, cand, sym
+                if child is None:
+                    break
+                c = pick
+            code = child
+            match.append(c)
+            pos += 1
+        emit(code)
+        written.extend(match)
+        if pos < total:
+            if nxt < 4096:
+                c = data[pos]
+                table[(code << 8) | c] = nxt
+                kids.setdefault(code, []).append((c, nxt))
+                if nxt == (1 << size):
+                    size += 1
+                nxt += 1
+            else:
+                emit(clear)
+                size, nxt = mcs + 1, eoi + 1
+                table.clear()
+                kids.clear()
+    emit(eoi)
+    if bits:
+        out.append(acc & 255)
+    blocks = bytearray([mcs])
+    for k in range(0, len(out), 255):
+        chunk = out[k:k + 255]
+        blocks.append(len(chunk))
+        blocks += chunk
+    blocks.append(0)
+    return bytes(blocks), written
+
+
+def _gif_write(images, durations, loop, lossy, progress):
+    """Write "P" images that share one palette, storing only what changes between frames."""
+    n = len(images)
+    w, h = images[0].size
+    raws = [im.tobytes() for im in images]
+    used = sorted(set().union(*(set(r) for r in raws)))
+    full = images[0].getpalette()
+    rgb = [tuple(full[3 * i:3 * i + 3]) for i in used]
+    remap = bytearray(256)
+    for new, old in enumerate(used):
+        remap[old] = new
+    raws = [r.translate(bytes(remap)) for r in raws]
+    T = len(used)  # transparent index
+    bits = max(1, (T).bit_length())
+    mcs = max(2, bits)
+    limit = lossy * lossy
+    close = []
+    for a in rgb:
+        row = {}
+        for j, b in enumerate(rgb):
+            d = sum((x - y) ** 2 for x, y in zip(a, b))
+            if d <= limit:
+                row[j] = d
+        close.append(row)
+    near = close if lossy else None
+
+    out = bytearray(b"GIF89a")
+    out += struct.pack("<HHBBB", w, h, 0x80 | 0x70 | (bits - 1), 0, 0)
+    pal = [v for c in rgb for v in c]
+    out += bytes(pal) + bytes(3 * (1 << bits) - len(pal))
+    if loop:
+        out += b"!\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+
+    canvas = None
+    for k, raw in enumerate(raws):
+        if progress and progress(k, n) is False:
+            raise GifCancelled()
+        if canvas is None:
+            x0, y0, bw, bh = 0, 0, w, h
+            data, written = _gif_lzw(raw, w, mcs, near, T)
+            canvas = bytearray(written)
+        else:
+            changed = [i for i, (c, old) in enumerate(zip(raw, canvas)) if c != old and old not in close[c]]
+            if changed:
+                xs = [i % w for i in changed]
+                x0, y0 = min(xs), changed[0] // w
+                bw, bh = max(xs) - x0 + 1, changed[-1] // w - y0 + 1
+            else:
+                x0, y0, bw, bh = 0, 0, 1, 1
+            where = [y * w + x for y in range(y0, y0 + bh) for x in range(x0, x0 + bw)]
+            flags = set(changed)
+            clear = bytes(raw[i] if i in flags else T for i in where)
+            solid = bytes(raw[i] for i in where)
+            data, written = min((_gif_lzw(d, bw, mcs, near, T) for d in (clear, solid)), key=lambda r: len(r[0]))
+            for i, c in zip(where, written):
+                if c != T:
+                    canvas[i] = c
+        out += struct.pack("<BBBBHBB", 0x21, 0xF9, 4, 0x05, durations[k] // 10, T, 0)
+        out += struct.pack("<BHHHHB", 0x2C, x0, y0, bw, bh, 0)
+        out += data
+    out += b";"
+    if progress:
+        progress(n, n)
+    return bytes(out)
+
+
+def build_gif(frames, durations, colors=256, dither=False, shared=True, optimize=True, loop=True, scale=1, smooth=False, progress=None, lossy=0):
     n = len(frames)
     colors = max(2, min(256, int(colors)))
     dth = _DITHER_FS if dither else _DITHER_NONE
@@ -1171,6 +1322,17 @@ def build_gif(frames, durations, colors=256, dither=False, shared=True, optimize
             return im.quantize(palette=pal, dither=dth)
         q = im.quantize(colors=colors, method=_Q_MEDIANCUT, dither=_DITHER_NONE)
         return im.quantize(palette=q, dither=dth) if dither else q
+
+    if shared and optimize:
+        images = []
+        for i in range(n):
+            if progress and progress(0, n) is False:
+                raise GifCancelled()
+            images.append(prep(i))
+        if len(set().union(*(set(im.tobytes()) for im in images))) > 255:
+            pal = _gif_shared_palette(frames, 255)  # keep one index free for transparency
+            images = [prep(i) for i in range(n)]
+        return _gif_write(images, durations, loop, max(0, int(lossy)), progress)
 
     def rest():
         for i in range(1, n):
@@ -1508,7 +1670,7 @@ class ToreEditorPanel(ttk.Frame):
     def _set_title(self, fn, n):
         mod = " *" if self.modified else ""
         if self.standalone:
-            self.top.title("TORE Editor v1.5.1 - By Theruler76 - %s%s   %s" % (fn, mod, tr("title.frame", i=self.idx + 1, n=n)))
+            self.top.title("TORE Editor v1.5.2 - By Theruler76 - %s%s   %s" % (fn, mod, tr("title.frame", i=self.idx + 1, n=n)))
         elif self.info_lbl is not None:
             self.info_lbl.config(text="%s%s   %s" % (fn, mod, tr("title.frame", i=self.idx + 1, n=n)))
         cb = self.on_state_change
@@ -1784,7 +1946,7 @@ class ToreEditorPanel(ttk.Frame):
         self._reg(ttk.Radiobutton(t1, value="end", variable=self.scope), "sc.end").pack(side="left")
         ttk.Separator(t1, orient="vertical").pack(side="left", fill="y", padx=8)
         self._reg(ttk.Label(t1), "ball.h").pack(side="left")
-        self.sp_h = ttk.Spinbox(t1, from_=-MAX_Y, to=MAX_Y - BALL_Y_MIN, width=4, textvariable=self.ball_h, command=self.set_ball_h)
+        self.sp_h = ttk.Spinbox(t1, from_=-(FH - Y_OFFSET), to=FH - Y_OFFSET - BALL_Y_MIN, width=4, textvariable=self.ball_h, command=self.set_ball_h)
         self.sp_h.pack(side="left", padx=2)
         self.sp_h.bind("<Return>", self.set_ball_h)
         self.sp_h.bind("<FocusOut>", self.set_ball_h)
@@ -2044,7 +2206,7 @@ class ToreEditorPanel(ttk.Frame):
                 g = self.scene.frames[i].figs[s]
                 xl, xh = xlim(g[2])
                 lox, hix = max(lox, xl - g[0]), min(hix, xh - g[0])
-                loy, hiy = max(loy, self._ylo(g[2]) - g[1]), min(hiy, MAX_Y - g[1])
+                loy, hiy = max(loy, self._ylo(g[2]) - g[1]), min(hiy, max_y(g[2]) - g[1])
         dx = max(lox, min(hix, dx))
         dy = max(loy, min(hiy, dy))
         for i in rng:
@@ -2059,7 +2221,7 @@ class ToreEditorPanel(ttk.Frame):
             h = int(self.ball_h.get())
         except (tk.TclError, ValueError):
             return
-        h = max(-MAX_Y, min(MAX_Y - BALL_Y_MIN, h))
+        h = max(-(FH - Y_OFFSET), min(FH - Y_OFFSET - BALL_Y_MIN, h))
         s, b = self.fr.index_of("S"), self.fr.index_of("B")
         if s is None or b is None:
             return
@@ -2068,7 +2230,7 @@ class ToreEditorPanel(ttk.Frame):
         self.snap()
         for i in self.frames_in_scope():
             f = self.scene.frames[i]
-            f.figs[b][1] = max(BALL_Y_MIN, min(MAX_Y, f.figs[s][1] - h))
+            f.figs[b][1] = max(BALL_Y_MIN, min(max_y(f.figs[b][2]), f.figs[s][1] - h))
             f.touch()
         self.refresh()
 
@@ -2326,7 +2488,9 @@ class ToreEditorPanel(ttk.Frame):
             self.drag = dict(kind="stroke")
             return
         if t == "way":
-            if sl is not None and self.sel is None:
+            # No path in progress: clicking another sprite selects it. Shift+click forces a waypoint there.
+            new_sprite = sl is not None and sl != self.sel and sl not in self.multi
+            if new_sprite and (self.sel is None or not (self.way or e.state & 1)):
                 return self.select(sl)
             if self.sel is None:
                 return self.note(tr("st.way_first"))
@@ -2334,7 +2498,7 @@ class ToreEditorPanel(ttk.Frame):
             x, y = self.ptr_pos(e.x, e.y, sid)
             xl, xh = xlim(sid)
             x = max(float(xl), min(float(xh), x))
-            y = max(0.0, min(float(MAX_Y), y))
+            y = max(0.0, min(float(max_y(sid)), y))
             self.way.append((x, y))
             self.draw_overlay()
             return
@@ -2374,7 +2538,7 @@ class ToreEditorPanel(ttk.Frame):
             x, y = self.ptr_pos(e.x, e.y, sid)
             xl, xh = xlim(sid)
             x = max(float(xl), min(float(xh), x))
-            y = max(0.0, min(float(MAX_Y), y))
+            y = max(0.0, min(float(max_y(sid)), y))
             t = time.time() - self.stroke["t0"]
             if e.state & 1:
                 self.stroke["pts"] = [self.stroke["pts"][0], (x, y)]
@@ -2546,7 +2710,7 @@ class ToreEditorPanel(ttk.Frame):
         elif self.sel is not None and cls(self.fr.figs[self.sel][2]) not in "LR":
             sid = self.fr.figs[self.sel][2]
             tx, ty = self.ptr_pos(e.x, e.y, sid)
-            tx, ty = max(xlim(sid)[0], min(xlim(sid)[1], round(tx))), max(0, min(MAX_Y, round(ty)))
+            tx, ty = max(xlim(sid)[0], min(xlim(sid)[1], round(tx))), max(0, min(max_y(sid), round(ty)))
             nm = self.names().get(self.sel, tr("name.sprite"))
             m.add_command(label=tr("cx.path_to", name=nm), command=lambda: self.make_path(self.sel, tx, ty))
             m.add_command(label=tr("cx.path_n"), command=lambda: self.path_n(tx, ty))
@@ -3090,7 +3254,7 @@ class ToreEditorPanel(ttk.Frame):
             a, b = self.idx, n - 1
         else:
             a, b = 0, n - 1
-        return a, b, list(range(a, b + 1, max(1, s["step"])))
+        return a, b, list(range(a, b + 1))
 
     def _gif_render(self, s, idx, progress):
         out = []
@@ -3111,12 +3275,12 @@ class ToreEditorPanel(ttk.Frame):
         frames = self._gif_render(s, idx, lambda i, n: progress(0.25 * i / n, tr("gif.rendering", i=i + 1, n=n)))
         durs = gif_durations(idx, b, s["fps"], s["hold"])
         data = build_gif(frames, durs, colors=s["colors"], dither=s["dither"], shared=s["shared"],
-                         optimize=s["optimize"], loop=s["loop"], scale=s["scale"], smooth=s["smooth"],
+                         optimize=s["optimize"], lossy=s["lossy"], loop=s["loop"], scale=s["scale"], smooth=s["smooth"],
                          progress=lambda i, n: progress(0.25 + 0.75 * i / n, tr("gif.encoding", i=min(i + 1, n), n=n)))
         return data, len(frames), (frames[0].width * s["scale"], frames[0].height * s["scale"])
 
     def export_gif(self):
-        dflt = dict(range="all", area="cam", scale=2, smooth=False, fps=self._fps(), step=1, hold=500, loop=True, preset="High quality", colors=256, shared=True, dither=False, optimize=True)
+        dflt = dict(range="all", area="cam", scale=2, smooth=False, fps=self._fps(), lossy=0, hold=500, loop=True, preset="High quality", colors=256, shared=True, dither=False, optimize=True)
         cfg = dict(dflt, **(getattr(self, "_gif_cfg", None) or {}))
         w = tk.Toplevel(self.top)
         w.title(tr("gif.title"))
@@ -3136,7 +3300,7 @@ class ToreEditorPanel(ttk.Frame):
 
         def settings():
             return dict(range=V["range"].get(), area=V["area"].get(), scale=num("scale", 1, 8),
-                        smooth=bool(V["smooth"].get()), fps=num("fps", 1, 50), step=num("step", 1, 8),
+                        smooth=bool(V["smooth"].get()), fps=num("fps", 1, 50), lossy=num("lossy", 0, 100),
                         hold=num("hold", 0, 10000), loop=bool(V["loop"].get()), preset=V["preset"].get(),
                         colors=num("colors", 2, 256), shared=bool(V["shared"].get()),
                         dither=bool(V["dither"].get()), optimize=bool(V["optimize"].get()))
@@ -3167,9 +3331,9 @@ class ToreEditorPanel(ttk.Frame):
                 busy[0] = False
             update_info()
 
-        for k in ("range", "area", "scale", "fps", "step", "hold"):
+        for k in ("range", "area", "scale", "fps", "hold"):
             V[k].trace_add("write", update_info)
-        for k in ("colors", "shared", "dither", "optimize", "step"):
+        for k in ("colors", "shared", "dither", "optimize", "lossy"):
             V[k].trace_add("write", custom)
 
         P = dict(padx=8, pady=3)
@@ -3204,12 +3368,13 @@ class ToreEditorPanel(ttk.Frame):
         cb_.bind("<<ComboboxSelected>>", apply_preset)
         self._reg(ttk.Label(g3), "gif.colors").grid(row=1, column=0, sticky="w", **P)
         ttk.Spinbox(g3, from_=2, to=256, width=5, textvariable=V["colors"]).grid(row=1, column=1, sticky="w")
-        self._reg(ttk.Label(g3), "gif.step").grid(row=1, column=2, sticky="e", padx=(8, 2))
-        ttk.Spinbox(g3, from_=1, to=8, width=4, textvariable=V["step"]).grid(row=1, column=3, sticky="w")
+        lossy_text, tip_text = GIF_EXTRA_TEXT.get(str(_load_settings().get("lang", "")).lower()[:2], GIF_EXTRA_TEXT["en"])
+        ttk.Label(g3, text=lossy_text).grid(row=5, column=0, columnspan=2, sticky="w", **P)
+        ttk.Spinbox(g3, from_=0, to=100, increment=4, width=5, textvariable=V["lossy"]).grid(row=5, column=2, sticky="w")
         self._reg(ttk.Checkbutton(g3, variable=V["shared"]), "gif.shared").grid(row=2, column=0, columnspan=4, sticky="w", **P)
         self._reg(ttk.Checkbutton(g3, variable=V["dither"]), "gif.dither").grid(row=3, column=0, columnspan=4, sticky="w", **P)
         self._reg(ttk.Checkbutton(g3, variable=V["optimize"]), "gif.optimize").grid(row=4, column=0, columnspan=4, sticky="w", **P)
-        self._reg(ttk.Label(g3, foreground="#555"), "gif.tip").grid(row=5, column=0, columnspan=4, sticky="w", padx=8, pady=(2, 6))
+        ttk.Label(g3, foreground="#555", text=tip_text).grid(row=6, column=0, columnspan=4, sticky="w", padx=8, pady=(2, 6))
 
         ttk.Label(w, textvariable=info).grid(row=3, column=0, sticky="w", padx=12, pady=(4, 0))
         pb = ttk.Progressbar(w, maximum=100)
@@ -4001,7 +4166,7 @@ class ToreEditorPanel(ttk.Frame):
         return BALL_Y_MIN if cls(sid) == "B" else 0
 
     def _clampy(self, v, sid=None):
-        return max(self._ylo(sid) if sid is not None else 0, min(MAX_Y, int(round(v))))
+        return max(self._ylo(sid) if sid is not None else 0, min(max_y(sid), int(round(v))))
 
 
     def mirror_sel(self):
@@ -4067,7 +4232,8 @@ class ToreEditorPanel(ttk.Frame):
                 for wx, wv in wpos:
                     qx, qy = persp_from_world(bw[0] + wx - w0[0], bw[1] + wv - w0[1])
                     seq.append((qx - hs, qy))
-                slotpos[s], hit = clamp_field(seq, *xlim(fs[self.idx].figs[s][2]), ylo=float(self._ylo(fs[self.idx].figs[s][2])))
+                slotpos[s], hit = clamp_field(seq, *xlim(fs[self.idx].figs[s][2]), ylo=float(self._ylo(fs[self.idx].figs[s][2])),
+                                              yhi=float(max_y(fs[self.idx].figs[s][2])))
                 blocked += hit
             shadow = next((t for t in slots if cls(fs[self.idx].figs[t][2]) == "S"), None)
             if shadow is not None:
